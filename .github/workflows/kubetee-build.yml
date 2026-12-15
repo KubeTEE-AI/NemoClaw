@@ -95,6 +95,50 @@ jobs:
           retention-days: ${{ github.event_name == 'pull_request' && 7 || 30 }}
           if-no-files-found: error
 
+  # kubetee-workspace, which saves and restores the Hermes workspace with
+  # restic: lint, the state machine against a stand-in restic and agent, and
+  # the restic pins. The Hermes jobs run the real save and restore.
+  workspace:
+    name: Workspace wrapper
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that restic.sha256 matches versions.json
+        run: |
+          python3 -I - <<'EOF'
+          import json
+          from pathlib import Path
+
+          pins = json.loads(Path("versions.json").read_text())["imageSources"]["fabric"]
+          lines = Path("image/kubetee-workspace/restic.sha256").read_text().split("\n")
+          checked = {name: digest for digest, name in (line.split("  ") for line in lines if line)}
+          pinned = {name: pins[name]["sha256"] for name in ("restic-amd64.bz2", "restic-arm64.bz2")}
+          if checked != pinned:
+              raise SystemExit(f"restic.sha256 {checked} differs from versions.json {pinned}")
+          for name in pinned:
+              if "/releases/download/v0.20.0/" not in pins[name]["url"]:
+                  raise SystemExit(f"{name} is not from restic's v0.20.0 release")
+          EOF
+      - name: Lint with the repository's ruff
+        run: |
+          python_image=$(sed -n 's/^ARG PYTHON_IMAGE=//p' image/fabric/Dockerfile)
+          docker run --rm -v "$PWD:/repo:ro" -w /repo "$python_image" sh -c '
+            printf "%s\n" "ruff==0.17.5 --hash=sha256:40ca8afaac309b41a5b2e09e4e7beb1f824826b93c25697c4d74f573324fba4e" > /tmp/ruff.txt
+            python3 -m pip install --quiet --no-cache-dir --root-user-action=ignore --require-hashes -r /tmp/ruff.txt
+            ruff check --no-cache image/kubetee-workspace
+            ruff format --no-cache --diff image/kubetee-workspace'
+      - name: Check the integration script
+        run: shellcheck --severity=warning image/kubetee-workspace/tests/integration.sh
+      - name: Test the state machine, with Landlock
+        run: |
+          python_image=$(sed -n 's/^ARG PYTHON_IMAGE=//p' image/fabric/Dockerfile)
+          docker run --rm --network none --user 10001:10001 -e KUBETEE_TEST_REQUIRE_LANDLOCK=1 \
+            -v "$PWD/image/kubetee-workspace:/src:ro" "$python_image" \
+            python3 -I /src/tests/test_kubetee_workspace.py
+
   hermes:
     name: Hermes image / ${{ matrix.arch }}
     strategy:
@@ -104,9 +148,13 @@ jobs:
           - arch: arm64
             platform: linux_arm64
             runner: ubuntu-24.04-arm
+            versitygw: versitygw_v1.12.0_Linux_arm64.tar.gz
+            versitygw-sha256: 3d7f2cf798db0d50029af945a713cf0377b67a50d314b0ad3f4b0fe47970d7b6
           - arch: amd64
             platform: linux_amd64
             runner: ubuntu-24.04
+            versitygw: versitygw_v1.12.0_Linux_x86_64.tar.gz
+            versitygw-sha256: 15b44981a0e50e3c96eaa44c416b396a12122fe3f625e71f2db1c26cf36d508e
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     permissions:
@@ -152,6 +200,23 @@ jobs:
           cargo images build --platform "$AGENT_PLATFORM" "${cache[@]}" hermes
       - name: Qualify the image
         run: cargo images qualify nc-fabric:hermes
+      # A local S3 server for the workspace test: versitygw v1.12.0, checked
+      # against the release's SHA-256 before it runs.
+      - name: Fetch the test S3 server
+        env:
+          ASSET: ${{ matrix.versitygw }}
+          ASSET_SHA256: ${{ matrix.versitygw-sha256 }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/versitygw"
+          cd "$RUNNER_TEMP/versitygw"
+          curl -fsSL -o "$ASSET" "https://github.com/versity/versitygw/releases/download/v1.12.0/$ASSET"
+          printf '%s  %s\n' "$ASSET_SHA256" "$ASSET" | sha256sum --check --strict
+          tar -xzf "$ASSET"
+          binary=$(find . -type f -name versitygw -perm -u+x | head -n 1)
+          test -n "$binary"
+          echo "VERSITYGW=$RUNNER_TEMP/versitygw/${binary#./}" >> "$GITHUB_ENV"
+      - name: Save, wipe and restore a workspace with the image
+        run: bash image/kubetee-workspace/tests/integration.sh nc-fabric:hermes "$VERSITYGW"
       - name: Write the Kubernetes metadata bundle
         run: cargo images export-metadata nc-fabric:hermes --output "hermes-metadata-$ARCH.json"
       - name: Record what the image holds
