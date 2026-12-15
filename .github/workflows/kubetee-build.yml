@@ -1,0 +1,204 @@
+# SPDX-License-Identifier: Apache-2.0
+# KubeTEE build of NemoClaw: the CLI bundle and the Hermes agent image, from
+# this fork's `kubetee` branch. Upstream publishes no Hermes image, so KubeTEE
+# builds it here with upstream's own builder (`cargo ci bundle`, `cargo images`)
+# and upstream's setup actions, unchanged.
+#
+# Where the results go:
+# - Bundles: workflow artifacts `nemoclaw-<platform>` (a tar.gz and its sha256).
+# - Image: ghcr.io/kubetee-ai/nemoclaw-hermes, one tag per architecture, never
+#   reused. Always deploy by the digest the run summary prints.
+#   - push to `kubetee`, or a manual run: `<commit>-r<run>.<attempt>-<arch>`
+#   - pull request from this repository: `pr<N>-<commit>-r<run>.<attempt>-<arch>`,
+#     for local tests only. A cluster pins only digests built from `kubetee`.
+#   - pull request from another fork: built and checked, not pushed.
+name: KubeTEE build
+on:
+  pull_request:
+    branches: [kubetee]
+  push:
+    branches: [kubetee]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: kubetee-build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  IMAGE: ghcr.io/kubetee-ai/nemoclaw-hermes
+  # A pull request's run checks out a merge commit; name the results by its head.
+  SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+  # A pull request from another repository gets a read-only token.
+  PUBLISH: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+jobs:
+  bundle:
+    name: Bundle / ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: darwin_arm64
+            runner: macos-15
+          # Linux bundles build on Ubuntu 22.04 so they run on glibc 2.35.
+          - platform: linux_amd64
+            runner: ubuntu-22.04
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      TEST_PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: tree:0
+      - uses: ./.github/actions/setup-rust
+        with:
+          platform: ${{ matrix.platform }}
+          cache-prefix: kubetee-bundle-v1
+      - name: Build and verify bundle
+        run: cargo ci bundle
+      - name: Pack bundle
+        id: pack
+        run: |
+          version=$(jq -er '.Version // .version' "dist/$TEST_PLATFORM/manifest.json")
+          archive="nemoclaw-$TEST_PLATFORM.tar.gz"
+          tar -czf "$archive" -C dist "$TEST_PLATFORM"
+          if command -v sha256sum > /dev/null; then sum=$(sha256sum "$archive"); else sum=$(shasum -a 256 "$archive"); fi
+          printf '%s\n' "$sum" > "$archive.sha256"
+          {
+            echo "### Bundle $TEST_PLATFORM"
+            echo
+            echo "- Version: \`$version\`"
+            echo "- Source commit: \`$SOURCE_SHA\`"
+            echo "- sha256: \`${sum%% *}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+      - name: Attest the bundle
+        if: env.PUBLISH == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ steps.pack.outputs.archive }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nemoclaw-${{ matrix.platform }}
+          path: |
+            ${{ steps.pack.outputs.archive }}
+            ${{ steps.pack.outputs.archive }}.sha256
+          compression-level: 0
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 30 }}
+          if-no-files-found: error
+
+  hermes:
+    name: Hermes image / ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            platform: linux_arm64
+            runner: ubuntu-24.04-arm
+          - arch: amd64
+            platform: linux_amd64
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      AGENT_PLATFORM: linux/${{ matrix.arch }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/containerd-store
+      # cargo images compiles the build tool without the SDK, which needs
+      # neither protoc nor nextest.
+      - uses: ./.github/actions/setup-rust
+        with:
+          platform: ${{ matrix.platform }}
+          cache-prefix: kubetee-images-v1
+          tools: "false"
+      - name: Restore and save the verified image sources
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build/downloads
+          key: kubetee-image-sources-v1-${{ hashFiles('versions.json') }}
+      # Buildx reads the Actions cache service from these variables, which
+      # GitHub passes to actions but not to run steps.
+      - name: Expose the Actions cache to Buildx
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            for (const name of ["ACTIONS_CACHE_SERVICE_V2", "ACTIONS_CACHE_URL", "ACTIONS_RESULTS_URL", "ACTIONS_RUNTIME_TOKEN"]) {
+              if (process.env[name]) core.exportVariable(name, process.env[name]);
+            }
+      - name: Build the Hermes image with its Fabric metadata
+        env:
+          SAVE_GHA_CACHE: ${{ github.ref == 'refs/heads/kubetee' }}
+        run: |
+          cache=(--gha-cache kubetee-images)
+          if [ "$SAVE_GHA_CACHE" = true ]; then cache+=(--save-gha-cache); fi
+          cargo images build --platform "$AGENT_PLATFORM" "${cache[@]}" hermes
+      - name: Qualify the image
+        run: cargo images qualify nc-fabric:hermes
+      - name: Write the Kubernetes metadata bundle
+        run: cargo images export-metadata nc-fabric:hermes --output "hermes-metadata-$ARCH.json"
+      - name: Record what the image holds
+        run: |
+          upstream=$(sed -n 's/^ARG HERMES_IMAGE=//p' image/fabric/Dockerfile)
+          {
+            echo "### Hermes image, $ARCH"
+            echo
+            echo "- Source commit: \`$SOURCE_SHA\`"
+            echo "- Upstream Hermes image it copies from: \`$upstream\`"
+            echo "- Local image ID: \`$(docker image inspect nc-fabric:hermes --format '{{.Id}}')\`"
+            echo "- Size: $(docker image inspect nc-fabric:hermes --format '{{.Size}}') bytes"
+          } >> "$GITHUB_STEP_SUMMARY"
+      # Pushing doesn't change a digest: Docker's containerd store pushes the
+      # manifest it built.
+      - name: Push the image
+        id: push
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          tag="${SOURCE_SHA::9}-r$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT-$ARCH"
+          if [ -n "$PR" ]; then tag="pr$PR-$tag"; fi
+          target="$IMAGE:$tag"
+          printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag nc-fabric:hermes "$target"
+          docker push --quiet "$target" > /dev/null
+          digest=$(docker buildx imagetools inspect "$target" --format '{{.Manifest.Digest}}')
+          docker logout ghcr.io
+          case "$digest" in sha256:*) ;; *) echo "no digest for $target" >&2; exit 1 ;; esac
+          {
+            echo "- Pushed: \`$target\`"
+            echo "- Pull by digest: \`$IMAGE@$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          printf '%s@%s\n' "$IMAGE" "$digest" > "hermes-image-$ARCH.txt"
+      - name: Attest the image
+        if: env.PUBLISH == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hermes-image-${{ matrix.arch }}
+          path: |
+            hermes-metadata-${{ matrix.arch }}.json
+            hermes-image-${{ matrix.arch }}.txt
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 30 }}
+          if-no-files-found: warn
