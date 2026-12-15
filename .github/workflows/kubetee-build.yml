@@ -37,11 +37,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # macos-15 jobs were cancelled three times in a row on 2026-12-15 for
+          # lack of a runner; macos-26 is the other arm64 pool.
           - platform: darwin_arm64
-            runner: macos-15
+            runner: macos-26
           # Linux bundles build on Ubuntu 22.04 so they run on glibc 2.35.
           - platform: linux_amd64
             runner: ubuntu-22.04
+          - platform: linux_arm64
+            runner: ubuntu-22.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     permissions:
