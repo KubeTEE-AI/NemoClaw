@@ -60,9 +60,13 @@ started.
   shell. A login shell reads startup files such as `/sandbox/.bash_profile`,
   which live in the workspace, where the agent can change them. For the same
   reason, don't type your keys into an interactive shell in the sandbox.
-- `--tty` lets the prompts hide what you type.
+- `--tty` lets the prompts hide what you type. `unlock` takes your keys from a
+  terminal only while no agent runs: the agent may open terminals, so once it
+  runs, a terminal is no place for them. After `start-empty`, pass the keys
+  through a pipe with `--from-stdin`, as below.
 
-From a script, pass the same values as a JSON document on standard input:
+From a script, or once an agent runs, pass the same values as a JSON document
+on standard input, in an exec session without `--tty`:
 
 ```shell
 openshell sandbox exec -n SANDBOX --no-login-shell -- \
@@ -87,9 +91,9 @@ run the same way:
 
 | Command | What it does |
 |---|---|
-| `kubetee-workspace status` | Shows the state, the repository location, the last and next snapshot, and the last error. `--json` gives the same as JSON. It never shows a key. |
+| `kubetee-workspace status` | Shows the state, the repository location, the last and next snapshot, the last error and the confinement. `--json` gives the same as JSON. It never shows a key. |
 | `kubetee-workspace snapshot --wait` | Takes a snapshot now. |
-| `kubetee-workspace start-empty` | Starts the agent with an empty workspace, saving nothing, for this start only. You can unlock later into an empty repository to start saving. |
+| `kubetee-workspace start-empty` | Starts the agent with an empty workspace, saving nothing, for this start only. You can unlock later, with `--from-stdin`, into an empty repository to start saving. |
 
 Old snapshots stay in the repository. To remove them, run
 `restic forget --prune` against the repository from your own machine.
@@ -132,9 +136,14 @@ The image's default policy also makes `/dev/shm` writable, where
 - restic gets the keys in its own environment, never on its command line.
 - The agent runs under an extra Landlock layer that denies it
   `/dev/shm/kubetee-workspace` and `/opt/kubetee-workspace`, restic included,
-  and keeps it from tracing or signalling processes outside the layer. The
-  agent can neither read the keys nor run restic. Without Landlock the agent is
-  not started.
+  and keeps it from tracing processes outside the layer. The agent can neither
+  read the keys nor run restic. Without Landlock the agent is not started.
+- From Landlock ABI 6 (Linux 6.12) the layer also keeps the agent from
+  signalling `kubetee-workspace` and restic. On an older kernel the agent could
+  stop them, which halts saving but reveals no key; `status` shows which
+  applies.
+- Once an agent runs, `unlock` refuses to read keys from a terminal, which the
+  agent could open, and takes them only through a pipe.
 - Logs and status replace any key that appears in an error with `[redacted]`.
 
 ## Settings

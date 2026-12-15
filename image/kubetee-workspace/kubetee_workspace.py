@@ -18,7 +18,12 @@ line.
 
 The agent runs under an extra Landlock layer that excludes this program's
 control directory and its install directory (restic included), so the agent
-can neither read the credentials nor run restic itself.
+can neither read the credentials nor run restic itself. Landlock also keeps it
+from tracing processes outside the layer; from Landlock ABI 6 (Linux 6.12) it
+also keeps it from signalling them.
+
+The sandbox policy lets the agent open terminals, so once an agent runs,
+`unlock` refuses a terminal and takes the credentials only through a pipe.
 
 Subcommands:
   agent OPERATION [ARGS...]  Run `fabric-agent-ctl OPERATION`; `serve` is held
@@ -515,8 +520,10 @@ def confine(settings, required):
 
     The layer grants every right on every subtree except the private paths,
     so the agent keeps the access the sandbox policy gives it and loses only
-    those. Processes in the layer also cannot trace or signal processes outside
-    it, so they cannot read this program's memory or restic's environment.
+    those. Processes in the layer also cannot trace processes outside it, so
+    they cannot read this program's memory or restic's environment. From ABI 6
+    they cannot signal them either; on older kernels they could stop or kill
+    them, which halts saving but reveals nothing.
     """
     if settings.confine == "off":
         return None
@@ -565,7 +572,7 @@ def confine(settings, required):
             raise WorkspaceError(f"cannot enforce the Landlock layer: {os.strerror(error)}")
     finally:
         os.close(ruleset)
-    return {"abi": abi, "rules": granted}
+    return {"abi": abi, "rules": granted, "signals_scoped": abi >= 6}
 
 
 # restic ----------------------------------------------------------------------
@@ -955,12 +962,20 @@ class Supervisor:
             self.status["restic"] = json.loads(version.stdout).get("version")
         except ValueError:
             raise WorkspaceError("restic does not run") from None
+        abi = landlock_abi()
         if self.settings.confine == "off":
-            self.status["confinement"] = "off"
-        elif landlock_abi() < 1:
+            self.status["confinement"] = {"landlock_abi": None, "signals_scoped": False}
+        elif abi < 1:
             raise WorkspaceError(NO_LANDLOCK)
         else:
-            self.status["confinement"] = f"landlock-abi-{landlock_abi()}"
+            self.status["confinement"] = {"landlock_abi": abi, "signals_scoped": abi >= 6}
+            if abi < 6:
+                log(
+                    "confinement",
+                    landlock_abi=abi,
+                    message="this kernel's Landlock cannot keep the agent from signalling "
+                    "this program and restic; it can still not read the credentials",
+                )
         for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(number, self.on_signal)
         self.enter(AWAITING, restic=self.status["restic"])
@@ -1022,6 +1037,25 @@ def _prompt(label, default=None, hidden=False):
     else:
         line = sys.stdin.readline()
     return line.strip() or default
+
+
+def refuse_a_shared_terminal(settings):
+    """Refuse to take the credentials from a terminal once an agent may run.
+
+    The sandbox policy lets the agent open terminals under /dev/pts, so it
+    could read what the customer types into one. Before any agent runs the
+    terminal is safe; after that the credentials must come through a pipe,
+    which the agent cannot open.
+    """
+    if not os.isatty(sys.stdin.fileno()):
+        return
+    state = read_status(settings).get("state")
+    if state != AWAITING:
+        raise WorkspaceError(
+            f"the workspace is {state}, so an agent may be running and could read this "
+            "terminal; pipe the credentials as a JSON document instead: "
+            "`unlock --from-stdin`, in an exec session without --tty"
+        )
 
 
 def read_credentials(from_stdin):
@@ -1125,9 +1159,16 @@ def command_status(settings, as_json):
     saved = "-"
     if snapshot:
         saved = f"{snapshot.get('time')} {snapshot.get('id') or ''} {snapshot.get('result')}"
+    confinement = status.get("confinement") or {}
+    if confinement.get("landlock_abi"):
+        scoped = "scoped" if confinement.get("signals_scoped") else "not scoped"
+        layer = f"Landlock ABI {confinement['landlock_abi']}, signals {scoped}"
+    else:
+        layer = "off"
     lines = [
         f"state:          {status.get('state')} (since {status.get('state_since')})",
         f"agent:          {status.get('agent')}",
+        f"confinement:    {layer}",
         f"repository:     {location}",
         f"last snapshot:  {saved}",
         f"next snapshot:  {status.get('next_snapshot') or '-'}",
@@ -1155,6 +1196,7 @@ def main(argv):
         return command_confine(settings, arguments)
     if command == "unlock":
         from_stdin = "--from-stdin" in arguments
+        refuse_a_shared_terminal(settings)
         document = read_credentials(from_stdin)
         Credentials(document)
         identifier = submit(settings, "unlock", document)

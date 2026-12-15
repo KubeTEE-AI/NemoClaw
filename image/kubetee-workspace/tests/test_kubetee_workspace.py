@@ -164,6 +164,34 @@ class Run:
         document = credentials or self.fixture.credentials
         return self.cli("unlock", "--from-stdin", document=document)
 
+    def unlock_from_terminal(self):
+        """Run `unlock` on a terminal, typing the fixture's answers ahead."""
+        credentials = self.fixture.credentials
+        answers = [
+            credentials["endpoint"],
+            "",
+            credentials["bucket"],
+            "",
+            credentials["access_key_id"],
+            credentials["secret_access_key"],
+            credentials["repository_key"],
+        ]
+        primary, secondary = os.openpty()
+        try:
+            os.write(primary, "".join(f"{answer}\n" for answer in answers).encode())
+            return subprocess.run(
+                [sys.executable, "-I", str(PROGRAM), "unlock"],
+                env=self.environment,
+                stdin=secondary,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+        finally:
+            os.close(secondary)
+            os.close(primary)
+
     def status(self):
         try:
             return json.loads((self.control / "status.json").read_text())
@@ -437,6 +465,38 @@ class SupervisorTest(unittest.TestCase):
         self.assertEqual(run.state(), "running")
         self.assertEqual(len(run.reports()), 1)
         wait_for(lambda: "backup" in fixture.commands(), 20, "the first save")
+        run.stop()
+
+    def test_unlock_from_a_terminal_before_the_agent_runs(self):
+        fixture = Fixture(self)
+        run = fixture.start()
+        run.wait_state("awaiting_credentials")
+        result = run.unlock_from_terminal()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Repository key", result.stderr)
+        self.assertEqual(run.state(), "running")
+        wait_for(run.reports, what="the agent")
+        confinement = run.status()["confinement"]
+        if LANDLOCK:
+            self.assertGreaterEqual(confinement["landlock_abi"], 1)
+            self.assertEqual(confinement["signals_scoped"], confinement["landlock_abi"] >= 6)
+        run.assert_no_secret(result.stdout, result.stderr)
+        run.stop()
+
+    def test_a_terminal_is_refused_once_an_agent_runs(self):
+        fixture = Fixture(self)
+        run = fixture.start()
+        run.wait_state("awaiting_credentials")
+        self.assertEqual(run.cli("start-empty").returncode, 0)
+        wait_for(run.reports, what="the agent")
+        result = run.unlock_from_terminal()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could read this terminal", result.stderr)
+        self.assertNotIn("Storage endpoint", result.stderr)
+        self.assertEqual(run.state(), "running_without_backup")
+        self.assertEqual(fixture.commands(), ["version"])
+        self.assertEqual(run.unlock().returncode, 0)
+        self.assertEqual(run.state(), "running")
         run.stop()
 
     def test_other_credentials_are_refused_while_running(self):
