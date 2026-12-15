@@ -179,7 +179,6 @@ jobs:
           docker tag nc-fabric:hermes "$target"
           docker push --quiet "$target" > /dev/null
           digest=$(docker buildx imagetools inspect "$target" --format '{{.Manifest.Digest}}')
-          docker logout ghcr.io
           case "$digest" in sha256:*) ;; *) echo "no digest for $target" >&2; exit 1 ;; esac
           {
             echo "- Pushed: \`$target\`"
@@ -194,6 +193,10 @@ jobs:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
+      # The attestation is stored beside the image, so the login outlives the push.
+      - name: Log out of the registry
+        if: always() && env.PUBLISH == 'true'
+        run: docker logout ghcr.io
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hermes-image-${{ matrix.arch }}
