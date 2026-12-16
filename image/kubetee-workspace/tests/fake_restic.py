@@ -3,13 +3,21 @@
 
 It keeps repositories as plain directories under STORE (next to its bin/
 directory), checks the credentials against server.json there the way an S3
-server and restic would, and records each call's arguments and the names of its
-environment variables in calls.jsonl. It never records a secret value.
+server and restic would, and records each call's arguments, the names of its
+environment variables and its core file limit in calls.jsonl. It never records
+a secret value. A wrong region makes it report retries the way restic does.
+
+behaviour.json, next to server.json, changes one command's behaviour:
+{"COMMAND": {"code": N, "message": M}} fails it at once; adding "partial": true
+to "restore" fails it after one file is written; {"COMMAND": {"delay": S}} makes
+it wait S seconds first.
 """
 
+import datetime
 import hashlib
 import json
 import os
+import resource
 import sys
 import time
 from pathlib import Path
@@ -17,6 +25,7 @@ from pathlib import Path
 HOME = Path(__file__).resolve().parent.parent
 STORE = HOME / "store"
 SERVER = json.loads((HOME / "server.json").read_text())
+VALUE_FLAGS = ("--host", "--tag", "--latest", "--parent", "--target", "--exclude")
 
 
 def fail(code, message):
@@ -27,6 +36,12 @@ def fail(code, message):
 
 def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def value_of(argv, flag):
+    if flag in argv and argv.index(flag) + 1 < len(argv):
+        return argv[argv.index(flag) + 1]
+    return None
 
 
 def tree(root, excludes=()):
@@ -46,38 +61,47 @@ def tree(root, excludes=()):
 
 
 def main(argv):
-    options, arguments, index = {}, [], 0
-    flags = []
+    options, positional, flags = {}, [], []
+    index = 0
     while index < len(argv):
         argument = argv[index]
         if argument in ("--retry-lock", "--pack-size", "-o"):
             options.setdefault(argument, []).append(argv[index + 1])
             index += 2
             continue
-        if argument.startswith("--") and not arguments:
-            flags.append(argument)
+        if argument in VALUE_FLAGS:
+            index += 2
+            continue
+        if argument.startswith("--"):
+            if not positional:
+                flags.append(argument)
         else:
-            arguments.append(argument)
+            positional.append(argument)
         index += 1
     environment = os.environ
     with (HOME / "calls.jsonl").open("a") as calls:
         record = {
             "time": time.time(),
             "argv": argv,
-            "command": arguments[0] if arguments else "",
+            "command": positional[0] if positional else "",
             "environment": sorted(environment),
             "options": options,
             "flags": flags,
+            "core_limit": list(resource.getrlimit(resource.RLIMIT_CORE)),
+            "pid": os.getpid(),
         }
         calls.write(json.dumps(record) + "\n")
-    if arguments[:1] == ["version"]:
+    if positional[:1] == ["version"]:
         print(json.dumps({"message_type": "version", "version": "0.20.0", "go_os": "linux"}))
         return 0
     behaviour_path = HOME / "behaviour.json"
     behaviour = json.loads(behaviour_path.read_text()) if behaviour_path.exists() else {}
-    command = arguments[0]
-    if command in behaviour:
-        fail(behaviour[command]["code"], behaviour[command]["message"])
+    command = positional[0]
+    rule = behaviour.get(command) or {}
+    if rule.get("delay"):
+        time.sleep(rule["delay"])
+    elif rule and not rule.get("partial"):
+        fail(rule["code"], rule["message"])
     repository = environment["RESTIC_REPOSITORY"]
     if not repository.startswith("s3:https://"):
         fail(1, "not an s3 repository")
@@ -88,7 +112,16 @@ def main(argv):
     if environment.get("AWS_SECRET_ACCESS_KEY") != SERVER["secret_access_key"]:
         fail(1, "SignatureDoesNotMatch")
     if region != SERVER["region"]:
-        fail(1, f"AuthorizationHeaderMalformed: the region {region} is wrong")
+        # restic's first request is a HEAD; its error answer has no body.
+        for attempt in range(8):
+            sys.stderr.write(
+                f"Stat(<config/0000000000>) returned error, retrying after 0.{attempt}s: "
+                "400 Bad Request\n"
+            )
+            sys.stderr.flush()
+            time.sleep(0.05)
+        time.sleep(60)
+        fail(1, "gave up")
     bucket_path = STORE / bucket
     repo = bucket_path / prefix
     password = environment.get("RESTIC_PASSWORD", "")
@@ -112,23 +145,38 @@ def main(argv):
     if command == "cat":
         print(json.dumps({"version": 2, "id": "f" * 64}))
         return 0
+    if command == "list":
+        for snapshot in snapshots:
+            print(snapshot["id"])
+        return 0
     if command == "snapshots":
-        print(json.dumps(snapshots[-1:]))
+        tag = value_of(argv, "--tag")
+        latest = {}
+        for snapshot in snapshots:
+            if tag is None or tag in snapshot["tags"]:
+                latest[snapshot["hostname"]] = snapshot
+        print(json.dumps(sorted(latest.values(), key=lambda item: item["time"])))
         return 0
     if command == "backup":
-        source = arguments[1]
-        excludes = []
-        for position, argument in enumerate(argv):
-            if argument == "--exclude":
-                excludes.append(argv[position + 1])
+        source = positional[1]
+        excludes = [argv[at + 1] for at, item in enumerate(argv) if item == "--exclude"]
         files = tree(source, excludes)
-        if snapshots and "--skip-if-unchanged" in argv and snapshots[-1]["files"] == files:
+        parent = value_of(argv, "--parent")
+        host = value_of(argv, "--host")
+        base = [item for item in snapshots if item["id"] == parent]
+        if not base:
+            base = [item for item in snapshots if item["hostname"] == host][-1:]
+        if base and "--skip-if-unchanged" in argv and base[-1]["files"] == files:
             print(json.dumps({"message_type": "summary", "files_new": 0}))
             return 0
-        identifier = digest(f"{time.time_ns()}")
+        identifier = digest(f"{time.time_ns()}-{os.getpid()}")
+        moment = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")
         snapshot = {
             "id": identifier,
-            "time": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + f".{time.time_ns()}Z",
+            "time": moment + "000Z",
+            "hostname": host,
+            "tags": [value_of(argv, "--tag")],
+            "parent": parent,
             "paths": [source],
             "files": files,
         }
@@ -136,12 +184,14 @@ def main(argv):
         print(json.dumps({"message_type": "summary", "snapshot_id": identifier}))
         return 0
     if command == "restore":
-        identifier, _, subfolder = arguments[1].partition(":")
-        target = arguments[arguments.index("--target") + 1]
+        identifier, _, subfolder = positional[1].partition(":")
+        target = value_of(argv, "--target")
         found = [item for item in snapshots if item["id"] == identifier]
         if not found or subfolder != found[0]["paths"][0]:
             fail(1, "no matching snapshot")
-        for name, content in found[0]["files"].items():
+        for count, (name, content) in enumerate(found[0]["files"].items()):
+            if rule.get("partial") and count == 1:
+                fail(rule["code"], rule["message"])
             path = Path(target) / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(bytes.fromhex(content))

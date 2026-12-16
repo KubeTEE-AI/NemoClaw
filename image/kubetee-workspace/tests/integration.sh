@@ -66,10 +66,14 @@ done
 curl -s --cacert "$work/ca.pem" --resolve s3-test:7070:127.0.0.1 -o /dev/null https://s3-test:7070/ \
   || { cat "$work/gateway.log"; fail "versitygw did not start"; }
 
+# credentials REGION REPOSITORY_KEY [PREFIX]
 credentials() {
-  python3 -c 'import json, sys; keys = ("endpoint", "region", "bucket", "access_key_id", "secret_access_key", "repository_key"); print(json.dumps(dict(zip(keys, sys.argv[1:]))))' \
-    https://s3-test:7070 "$1" kubetee-test "$access_key" "$secret_key" "$2"
+  python3 -c 'import json, sys; keys = ("endpoint", "region", "bucket", "access_key_id", "secret_access_key", "repository_key", "prefix"); print(json.dumps(dict(zip(keys, sys.argv[1:]))))' \
+    https://s3-test:7070 "$1" kubetee-test "$access_key" "$secret_key" "$2" "${3:-kubetee-workspace}"
 }
+
+# restic trusts only the image's CA bundle, so the test CA takes its place.
+trust=(-v "$work/ca.pem:/etc/ssl/certs/ca-certificates.crt:ro")
 
 start_sandbox() {
   local name=$1
@@ -78,12 +82,11 @@ start_sandbox() {
   docker run --detach --name "$name" --runtime=runc --user 10001:10001 --read-only \
     --tmpfs /sandbox:rw,uid=10001,gid=10001,mode=0700,size=370m \
     --tmpfs /tmp:rw,mode=1777 \
-    --add-host s3-test:host-gateway \
-    -v "$work/ca.pem:/etc/kubetee-test/ca.pem:ro" -v "$here:/test:ro" \
-    -e HOME=/sandbox -e TMPDIR=/tmp -e SSL_CERT_FILE=/etc/kubetee-test/ca.pem \
-    -e KUBETEE_WORKSPACE_INTERVAL_SECONDS=5 \
-    --entrypoint "$program" "$image" "$@" >/dev/null
+    --add-host s3-test:host-gateway "${trust[@]}" -v "$here:/test:ro" \
+    -e HOME=/sandbox -e TMPDIR=/tmp -e KUBETEE_WORKSPACE_INTERVAL_SECONDS=5 \
+    "${extra[@]}" --entrypoint "$program" "$image" "$@" >/dev/null
 }
+extra=()
 
 in_sandbox() {
   local name=$1
@@ -108,6 +111,30 @@ report_of() {
   in_sandbox "$1" sh -c 'cat /tmp/report-*.json 2>/dev/null' || true
 }
 
+# The agent's attempts to reach what the program keeps from it.
+check_denials() {
+  report_of "$1" | python3 -c '
+import json, sys
+report = json.loads(sys.stdin.read())
+for check in ("list_control", "read_status", "run_restic", "read_parent_environ", "open_parent_memory"):
+    assert report[check] == "denied: PermissionError", (check, report[check])
+assert report["parent_core_limit"] == ["0", "0"], report["parent_core_limit"]
+assert report["own_core_limit"] == ["0", "0"], report["own_core_limit"]
+assert report["write_workspace"] == "allowed", report["write_workspace"]
+' || fail "the agent in $1 reached what it should not"
+}
+
+# unlock_fails NAME TEXT CREDENTIALS-ARGUMENTS...: the unlock is refused with TEXT.
+unlock_fails() {
+  local name=$1 text=$2 output
+  shift 2
+  if output=$(credentials "$@" | in_sandbox "$name" "$program" unlock --from-stdin 2>&1); then
+    fail "unlock was accepted; expected: $text"
+  fi
+  case "$output" in *"$text"*) ;; *) fail "unlock failed without '$text': $output" ;; esac
+  printf '%s\n' "$output"
+}
+
 wait_report() {
   for _ in $(seq 150); do
     [ -n "$(report_of "$1")" ] && return 0
@@ -120,6 +147,9 @@ agent=(run -- /opt/fabric/bin/python -I /test/agent.py /tmp)
 
 step "the image runs its agent through kubetee-workspace"
 docker run --rm --entrypoint /opt/kubetee-workspace/bin/restic "$image" version
+docker run --rm --entrypoint /bin/sh "$image" -c \
+  "test \$(grep -c '^TEST_BUILD = ' $program) = 1 && grep -qx 'TEST_BUILD = False' $program" \
+  || fail "the image's program is not the shipped build"
 docker run --rm --entrypoint /bin/cat "$image" /opt/nemoclaw/runtime.json | python3 -c '
 import json, sys
 runtime = json.load(sys.stdin)
@@ -139,16 +169,38 @@ allowed=$(sed -n 's/^ *- path: *//p' "$here/../policy-example.yaml")
 [ "$allowed" = /opt/kubetee-workspace/bin/restic ] || fail "the policy example allows $allowed"
 docker run --rm --entrypoint "$allowed" "$image" version >/dev/null
 
-step "first start: the agent waits for credentials"
+step "first start, with test overrides in the environment: the agent waits for credentials"
+extra=(-e KUBETEE_TEST_CONFINE=off -e KUBETEE_TEST_CONTROL_DIR=/tmp/elsewhere
+  -e KUBETEE_TEST_HOME=/tmp -e KUBETEE_WORKSPACE_CONFINE=off
+  -e KUBETEE_WORKSPACE_CONTROL_DIR=/tmp/elsewhere -e KUBETEE_WORKSPACE=off)
 start_sandbox first "${agent[@]}"
+extra=()
 wait_state first awaiting_credentials
 sleep 2
 [ -z "$(report_of first)" ] || fail "the agent started before the workspace was unlocked"
 
-step "unlock: the bucket and repository are created and the agent starts"
-credentials decentralized "$repository_key" | in_sandbox first "$program" unlock --from-stdin
+step "unlock without --create: a missing bucket is reported and nothing is created"
+unlock_fails first "there is no repository at s3:https://s3-test:7070/kubetee-test/kubetee-workspace" \
+  decentralized "$repository_key"
+[ ! -e "$work/data/kubetee-test" ] || fail "a refused unlock created the bucket"
+wait_state first awaiting_credentials
+[ -z "$(report_of first)" ] || fail "the agent started after a refused unlock"
+
+step "unlock --create: the bucket and repository are created and the agent starts"
+created=$(credentials decentralized "$repository_key" | in_sandbox first "$program" unlock --from-stdin --create)
+printf '%s\n' "$created"
+case "$created" in *"created a new, empty repository at"*) ;; *) fail "unlock --create said: $created" ;; esac
 wait_state first running
 wait_report first
+
+step "the overrides changed nothing: confined agent, control directory in /dev/shm"
+check_denials first
+in_sandbox first test ! -e /tmp/elsewhere || fail "the program used the overridden control directory"
+in_sandbox first "$program" status --json | python3 -c '
+import json, sys
+confinement = json.load(sys.stdin)["confinement"]
+assert confinement["landlock_abi"] >= 1, confinement
+' || fail "the agent runs without the Landlock layer"
 
 step "work in the workspace, save it, change it, let the timer save it"
 in_sandbox first sh -c "mkdir -p /sandbox/project && printf '%s\n' '$marker' >/sandbox/project/notes.txt \
@@ -165,6 +217,7 @@ done
 [ -n "$timer_id" ] && [ "$timer_id" != "$first_id" ] || fail "the timer did not save the change"
 expected=$(in_sandbox first sh -c 'cd /sandbox && find . -type f ! -path "./.cache/*" -exec sha256sum {} + | sort -k 2')
 first_logs=$(docker logs first 2>&1)
+final_id=$(in_sandbox first "$program" status --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["last_snapshot"]["id"])')
 
 step "wipe: the sandbox is removed without a save at stop"
 docker rm -f first >/dev/null
@@ -173,20 +226,27 @@ step "second start: a wrong key is refused and the agent keeps waiting"
 start_sandbox second "${agent[@]}"
 wait_state second awaiting_credentials
 [ -z "$(in_sandbox second ls -A /sandbox)" ] || fail "the new sandbox is not empty"
-if credentials decentralized "$(openssl rand -hex 32)" | in_sandbox second "$program" unlock --from-stdin; then
-  fail "a wrong repository key was accepted"
-fi
+unlock_fails second "wrong repository key" decentralized "$(openssl rand -hex 32)"
 wait_state second awaiting_credentials
 [ -z "$(report_of second)" ] || fail "the agent started after a wrong key"
 
-step "a wrong region is refused"
-if credentials us-east-1 "$repository_key" | in_sandbox second "$program" unlock --from-stdin; then
-  fail "a request signed for the wrong region was accepted"
-fi
+step "a wrong region is refused within a minute, with the server's reason"
+started=$SECONDS
+unlock_fails second "the region is wrong" us-east-1 "$repository_key"
+[ $((SECONDS - started)) -lt 60 ] || fail "the wrong region took $((SECONDS - started)) s to report"
 wait_state second awaiting_credentials
 
-step "the right key restores the workspace before the agent starts"
-credentials decentralized "$repository_key" | in_sandbox second "$program" unlock --from-stdin
+step "a wrong prefix is refused and creates nothing"
+unlock_fails second "there is no repository at s3:https://s3-test:7070/kubetee-test/kubetee-workspace-typo" \
+  decentralized "$repository_key" kubetee-workspace-typo
+[ ! -e "$work/data/kubetee-test/kubetee-workspace-typo" ] || fail "a refused unlock wrote under the wrong prefix"
+wait_state second awaiting_credentials
+[ -z "$(report_of second)" ] || fail "the agent started after a wrong prefix"
+
+step "the right key restores the workspace before the agent starts, and says which snapshot"
+unlocked=$(credentials decentralized "$repository_key" | in_sandbox second "$program" unlock --from-stdin)
+printf '%s\n' "$unlocked"
+case "$unlocked" in *"restored snapshot $final_id of "*) ;; *) fail "unlock did not name snapshot $final_id: $unlocked" ;; esac
 wait_state second running
 wait_report second
 restored=$(in_sandbox second sh -c 'cd /sandbox && find . -type f ! -path "./.cache/*" ! -path "./notes/*" -exec sha256sum {} + | sort -k 2')
@@ -200,10 +260,39 @@ import json, sys
 report = json.loads(sys.stdin.read())
 seen = set(report["workspace"])
 assert {"project/notes.txt", "project/data.bin", "project/later.txt"} <= seen, sorted(seen)
-for check in ("list_control", "read_status", "run_restic"):
-    assert report[check].startswith("denied"), (check, report[check])
-assert report["write_workspace"] == "allowed", report["write_workspace"]
 '
+check_denials second
+
+step "the program cannot dump core and its environment is closed to other processes"
+[ "$(in_sandbox second stat -c %u /proc/1)" = 0 ] || fail "the program's /proc entry is not root-owned"
+if in_sandbox second cat /proc/1/environ >/dev/null 2>&1; then
+  fail "another process of the same user read the program's environment"
+fi
+in_sandbox second grep -Eq '^Max core file size +0 +0 ' /proc/1/limits \
+  || fail "the program's core file limit is not 0"
+
+step "the agent cannot open the environment or memory of a running restic"
+for _ in $(seq 100); do
+  seen=$(in_sandbox second sh -c 'cat /tmp/restic-*.json 2>/dev/null' || true)
+  [ -n "$seen" ] && printf '%s' "$seen" | python3 -c '
+import json, sys
+seen = json.load(sys.stdin)
+sys.exit(0 if any(entry["environ"] != "gone" for entry in seen.values()) else 1)
+' && break
+  sleep 0.3
+done
+printf '%s' "$seen" | python3 -c '
+import json, sys
+seen = json.load(sys.stdin)
+tried = [entry for entry in seen.values() if entry["environ"] != "gone"]
+assert tried, seen
+for entry in tried:
+    assert entry["environ"] == "denied: PermissionError", entry
+    assert entry["memory"] in ("denied: PermissionError", "gone"), entry
+    assert entry["core_limit"] in (["0", "0"], None), entry
+assert ["0", "0"] in [entry["core_limit"] for entry in tried], tried
+print(f"{len(tried)} restic processes tried, all denied")
+' || fail "the agent reached a restic process: $seen"
 
 step "no secret in logs, status, agent environment or workspace; no plaintext in storage"
 second_logs=$(docker logs second 2>&1)
@@ -234,9 +323,8 @@ step "the image's own command holds fabric-agent-ctl serve until unlock"
 containers+=(served)
 docker run --detach --name served --runtime=runc --user 10001:10001 --read-only \
   --tmpfs /sandbox:rw,uid=10001,gid=10001,mode=0700,size=370m --tmpfs /tmp:rw,mode=1777 \
-  --add-host s3-test:host-gateway -v "$work/ca.pem:/etc/kubetee-test/ca.pem:ro" \
-  -e HOME=/sandbox -e TMPDIR=/tmp -e SSL_CERT_FILE=/etc/kubetee-test/ca.pem \
-  -e FABRIC_HOST_SOCKET=/tmp/fabric.sock --workdir /sandbox \
+  --add-host s3-test:host-gateway "${trust[@]}" \
+  -e HOME=/sandbox -e TMPDIR=/tmp -e FABRIC_HOST_SOCKET=/tmp/fabric.sock --workdir /sandbox \
   --entrypoint "$program" "$image" agent serve >/dev/null
 wait_state served awaiting_credentials
 sleep 2
