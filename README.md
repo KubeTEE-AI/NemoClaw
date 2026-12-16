@@ -89,6 +89,30 @@ Start with these Agent Configs recipes:
 
 Each recipe documents its required NemoClaw version, credentials, and limitations.
 
+## KubeTEE Hermes Image: Saving the Workspace
+
+The Hermes image that this fork builds for KubeTEE saves the agent's workspace to an encrypted [restic](https://restic.net) repository on S3-compatible storage, Hippius S3 by default, and restores it when the sandbox starts again.
+Its sandbox runs in a TEE, and `/sandbox` lives in the sandbox's memory, so without this the workspace is lost at every stop.
+You keep the keys:
+
+1. Once, make a repository key with `openssl rand -hex 32` and keep it outside the sandbox, with an S3 access key and secret for your bucket.
+2. Allow restic to reach the storage host with the rule in [`policy-example.yaml`](image/kubetee-workspace/policy-example.yaml).
+3. After each start, unlock the workspace. The agent waits until you do:
+
+   ```shell
+   openshell sandbox exec -n SANDBOX --no-login-shell --tty -- \
+     /opt/kubetee-workspace/bin/kubetee-workspace unlock
+   ```
+
+   The workspace is restored from the newest snapshot, `unlock` prints which one, the agent starts, and the workspace is saved every 5 minutes.
+   The first time, `unlock` asks you to type `create` before it makes a new, empty repository, so a mistyped bucket or prefix does not silently start you on an empty workspace.
+   `kubetee-workspace` keeps your keys in its own memory and hands them only to restic. The agent runs under an extra Landlock layer, and the tests check that it cannot read them. Processes you start in the sandbox yourself, such as an exec shell, are outside that layer and can read a running restic's keys.
+4. Check progress with `kubetee-workspace status`, run the same way. `status --check` exits with status 2 when saving needs attention.
+
+Use one repository for one sandbox at a time, and expect to lose what changed since the last snapshot if the sandbox is killed.
+
+[`image/kubetee-workspace/README.md`](image/kubetee-workspace/README.md) explains the mechanism, the policy, the settings and the tests.
+
 ## Roadmap
 
 The [GitHub milestones](https://github.com/NVIDIA/NemoClaw/milestones) track planned work, including [GTC DC 2026](https://github.com/NVIDIA/NemoClaw/milestone/12), [planned NemoClaw v0 features for Agent Configs](https://github.com/NVIDIA/NemoClaw/milestone/14), and [GTC SJC 2027](https://github.com/NVIDIA/NemoClaw/milestone/13).

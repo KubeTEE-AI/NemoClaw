@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# An OpenShell sandbox policy for the Hermes image with workspace saving.
+# It is the image's own default policy plus the storage rule. Use it as the
+# body of `network.policy.explicit` in a NemoClaw config, or with OpenShell
+# directly. Only restic may reach the storage host, and only on 443.
+version: 1
+filesystem_policy:
+  include_workdir: false
+  read_only: [/usr, /bin, /sbin, /lib, /lib64, /etc, /app, /opt, /proc]
+  # /dev/shm holds kubetee-workspace's request and status files, in memory.
+  # /dev/pts and /dev/ptmx let Hermes's browser chat open a terminal.
+  read_write: [/sandbox, /tmp, /dev/null, /dev/urandom, /home/node, /dev/pts, /dev/ptmx, /dev/shm]
+landlock:
+  # kubetee-workspace adds a Landlock layer of its own around the agent and
+  # refuses to start it without Landlock.
+  compatibility: hard_requirement
+process:
+  run_as_user: "10001"
+  run_as_group: "10001"
+network_policies:
+  workspace_storage:
+    name: workspace_storage
+    endpoints:
+      # Hippius S3. Use your provider's host if you store the workspace elsewhere.
+      - host: s3.hippius.com
+        port: 443
+        # restic signs its own requests, so OpenShell relays the TLS connection
+        # without terminating it: restic checks the storage provider's own
+        # certificate, and OpenShell's proxy never sees the requests in clear.
+        # In exchange the proxy does not inspect or audit them, and restic can
+        # reach any bucket on this host.
+        tls: skip
+    binaries:
+      - path: /opt/kubetee-workspace/bin/restic

@@ -927,6 +927,11 @@ fn assembly(image: &str) -> Result<()> {
 
 const AGENT_CTL: &str = "/opt/fabric/bin/fabric-agent-ctl";
 
+/// KubeTEE: the Hermes image starts Fabric's bridge through kubetee-workspace,
+/// which restores the agent's workspace and then runs `fabric-agent-ctl`.
+const KUBETEE_WORKSPACE_COMMAND: [&str; 2] =
+    ["/opt/kubetee-workspace/bin/kubetee-workspace", "agent"];
+
 /// The container the reference runtime serves from, as an OpenShell sandbox
 /// runs it: offline, read-only, with only its sandbox storage writable.
 pub fn lifecycle_arguments(name: &str, id: &str) -> Vec<String> {
@@ -1055,9 +1060,16 @@ pub fn qualify(image: &str) -> Result<()> {
         .ok_or_else(|| {
             format!("{image} has no {CATALOG_LABEL} label; build it with cargo images build")
         })?;
-    // OpenShell launches the runtime command, Fabric's own sandbox bridge.
-    if catalog["runtime"]["command"] != serde_json::json!([AGENT_CTL]) {
-        return Err(format!("{image}: its runtime command is not {AGENT_CTL}"));
+    // OpenShell launches the runtime command, Fabric's own sandbox bridge, or
+    // in KubeTEE's Hermes image kubetee-workspace, which runs that bridge.
+    let command = &catalog["runtime"]["command"];
+    if *command != serde_json::json!([AGENT_CTL])
+        && *command != serde_json::json!(KUBETEE_WORKSPACE_COMMAND)
+    {
+        return Err(format!(
+            "{image}: its runtime command is neither {AGENT_CTL} nor {}",
+            KUBETEE_WORKSPACE_COMMAND.join(" ")
+        ));
     }
     let id = inspected[0]["Id"].as_str().ok_or("image has no ID")?;
     assembly(id).map_err(|error| format!("{image}: {error}"))?;

@@ -334,6 +334,22 @@ RUN case "$TARGETARCH" in amd64|arm64) ;; *) exit 1 ;; esac \
     && tar -xzf "/sources/switchyard-${TARGETARCH}.tar.gz" \
         -C /opt/nemo-relay/plugins/switchyard --strip-components=1
 
+# KubeTEE: restic saves and restores the Hermes workspace, from its v0.20.0
+# release (commit 9c88ff768f10c192dc6a87619a65a16374080e33). versions.json pins
+# both downloads, and restic.sha256 checks them again here before the binary for
+# this platform is installed and asked for its version.
+FROM base AS restic-assets
+ARG TARGETARCH
+COPY --from=sources /restic-amd64.bz2 /restic-arm64.bz2 /restic-LICENSE /sources/
+COPY image/kubetee-workspace/restic.sha256 /sources/
+RUN case "$TARGETARCH" in amd64|arm64) ;; *) exit 1 ;; esac \
+    && cd /sources && sha256sum --check --strict restic.sha256 \
+    && python3 -c 'import bz2, shutil, sys; shutil.copyfileobj(bz2.open(sys.argv[1]), open(sys.argv[2], "wb"))' \
+        "restic-${TARGETARCH}.bz2" /tmp/restic \
+    && install -D -m 0755 /tmp/restic /opt/kubetee-workspace/bin/restic \
+    && rm /tmp/restic \
+    && /opt/kubetee-workspace/bin/restic version --json | python3 -c 'import json, os, sys; found = json.load(sys.stdin); sys.exit(None if (found["version"], found["go_os"], found["go_arch"]) == ("0.20.0", "linux", os.environ["TARGETARCH"]) else f"unexpected restic {found}")'
+
 FROM interactive AS hermes
 COPY --from=sources --chmod=0644 /anydoc-LICENSE /xterm-LICENSE /jetbrains-mono-OFL.txt /opt/nemoclaw/source/
 COPY image/fabric/hermes-NOTICES.md /opt/nemoclaw/source/hermes/
@@ -377,6 +393,38 @@ ENV HERMES_WEB_DIST=/opt/hermes/hermes_cli/web_dist HERMES_NODE=/usr/local/bin/n
 # Browser chat runs Hermes's terminal UI in a pseudo-terminal, so this image's
 # default policy lets the agent open one; catalog.py adds read_write to it.
 RUN printf '%s\n' '{"nvidia.fabric.hermes": {"files": ["/opt/hermes", "/opt/nemo-relay/plugins/switchyard"], "binaries": [], "read_write": ["/dev/pts", "/dev/ptmx"]}}' > /opt/nemoclaw/adapters.json
+# KubeTEE: Hermes starts through kubetee-workspace, which restores the workspace
+# from the customer's encrypted restic repository before the agent starts and
+# saves it on a timer; image/kubetee-workspace/README.md describes it. It keeps
+# its request and status files in /dev/shm, which the policy makes writable, and
+# lists / at build time because the sandbox policy does not let it read /.
+# The build refuses a copy of the program made for tests, which takes its
+# paths from the environment: tests/check_shipped.py checks that TEST_BUILD
+# is bound once, as `TEST_BUILD = False`.
+COPY --from=restic-assets /opt/kubetee-workspace /opt/kubetee-workspace
+COPY --from=restic-assets --chmod=0644 /sources/restic-LICENSE /opt/nemoclaw/source/
+COPY --chmod=0755 image/kubetee-workspace/kubetee_workspace.py /opt/kubetee-workspace/bin/kubetee-workspace
+RUN --mount=type=bind,source=image/kubetee-workspace/tests/check_shipped.py,target=/tmp/check_shipped.py \
+    /opt/fabric/bin/python -I /tmp/check_shipped.py /opt/kubetee-workspace/bin/kubetee-workspace \
+    && ln -s /opt/kubetee-workspace/bin/kubetee-workspace /usr/local/bin/kubetee-workspace \
+    && install -d -m 0755 /opt/kubetee-workspace/share \
+    && ls -A / > /opt/kubetee-workspace/share/rootfs-entries
+RUN /opt/fabric/bin/python - <<'EOF'
+import json
+from pathlib import Path
+
+runtime_path = Path("/opt/nemoclaw/runtime.json")
+runtime = json.loads(runtime_path.read_text())
+if runtime["command"] != ["/opt/fabric/bin/fabric-agent-ctl"]:
+    raise SystemExit(f"unexpected runtime command {runtime['command']}")
+runtime["command"] = ["/opt/kubetee-workspace/bin/kubetee-workspace", "agent"]
+runtime["required_paths"].append("/opt/kubetee-workspace")
+runtime_path.write_text(json.dumps(runtime, indent=2) + "\n")
+adapters_path = Path("/opt/nemoclaw/adapters.json")
+adapters = json.loads(adapters_path.read_text())
+adapters["nvidia.fabric.hermes"]["read_write"].append("/dev/shm")
+adapters_path.write_text(json.dumps(adapters) + "\n")
+EOF
 USER node
 
 FROM common-wheels AS pi-build
