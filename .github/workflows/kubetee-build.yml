@@ -2,7 +2,9 @@
 # KubeTEE build of NemoClaw: the CLI bundle and the Hermes agent image, from
 # this fork's `kubetee` branch. Upstream publishes no Hermes image, so KubeTEE
 # builds it here with upstream's own builder (`cargo ci bundle`, `cargo images`)
-# and upstream's setup actions, unchanged.
+# and upstream's setup actions, unchanged but for one KubeTEE line: `cargo images
+# qualify` also accepts the Hermes image's runtime command, kubetee-workspace,
+# which restores the workspace before it runs fabric-agent-ctl.
 #
 # Where the results go:
 # - Bundles: workflow artifacts `nemoclaw-<platform>` (a tar.gz and its sha256).
