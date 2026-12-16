@@ -399,12 +399,13 @@ RUN printf '%s\n' '{"nvidia.fabric.hermes": {"files": ["/opt/hermes", "/opt/nemo
 # its request and status files in /dev/shm, which the policy makes writable, and
 # lists / at build time because the sandbox policy does not let it read /.
 # The build refuses a copy of the program made for tests, which takes its
-# paths from the environment.
+# paths from the environment: tests/check_shipped.py checks that TEST_BUILD
+# is bound once, as `TEST_BUILD = False`.
 COPY --from=restic-assets /opt/kubetee-workspace /opt/kubetee-workspace
 COPY --from=restic-assets --chmod=0644 /sources/restic-LICENSE /opt/nemoclaw/source/
 COPY --chmod=0755 image/kubetee-workspace/kubetee_workspace.py /opt/kubetee-workspace/bin/kubetee-workspace
-RUN test "$(grep -c '^TEST_BUILD = ' /opt/kubetee-workspace/bin/kubetee-workspace)" = 1 \
-    && grep -qx 'TEST_BUILD = False' /opt/kubetee-workspace/bin/kubetee-workspace \
+RUN --mount=type=bind,source=image/kubetee-workspace/tests/check_shipped.py,target=/tmp/check_shipped.py \
+    /opt/fabric/bin/python -I /tmp/check_shipped.py /opt/kubetee-workspace/bin/kubetee-workspace \
     && ln -s /opt/kubetee-workspace/bin/kubetee-workspace /usr/local/bin/kubetee-workspace \
     && install -d -m 0755 /opt/kubetee-workspace/share \
     && ls -A / > /opt/kubetee-workspace/share/rootfs-entries
