@@ -1066,7 +1066,10 @@ pub fn qualify(image: &str) -> Result<()> {
     if *command != serde_json::json!([AGENT_CTL])
         && *command != serde_json::json!(KUBETEE_WORKSPACE_COMMAND)
     {
-        return Err(format!("{image}: its runtime command is not {AGENT_CTL}"));
+        return Err(format!(
+            "{image}: its runtime command is neither {AGENT_CTL} nor {}",
+            KUBETEE_WORKSPACE_COMMAND.join(" ")
+        ));
     }
     let id = inspected[0]["Id"].as_str().ok_or("image has no ID")?;
     assembly(id).map_err(|error| format!("{image}: {error}"))?;

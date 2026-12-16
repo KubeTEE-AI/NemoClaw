@@ -398,10 +398,14 @@ RUN printf '%s\n' '{"nvidia.fabric.hermes": {"files": ["/opt/hermes", "/opt/nemo
 # saves it on a timer; image/kubetee-workspace/README.md describes it. It keeps
 # its request and status files in /dev/shm, which the policy makes writable, and
 # lists / at build time because the sandbox policy does not let it read /.
+# The build refuses a copy of the program made for tests, which takes its
+# paths from the environment.
 COPY --from=restic-assets /opt/kubetee-workspace /opt/kubetee-workspace
 COPY --from=restic-assets --chmod=0644 /sources/restic-LICENSE /opt/nemoclaw/source/
 COPY --chmod=0755 image/kubetee-workspace/kubetee_workspace.py /opt/kubetee-workspace/bin/kubetee-workspace
-RUN ln -s /opt/kubetee-workspace/bin/kubetee-workspace /usr/local/bin/kubetee-workspace \
+RUN test "$(grep -c '^TEST_BUILD = ' /opt/kubetee-workspace/bin/kubetee-workspace)" = 1 \
+    && grep -qx 'TEST_BUILD = False' /opt/kubetee-workspace/bin/kubetee-workspace \
+    && ln -s /opt/kubetee-workspace/bin/kubetee-workspace /usr/local/bin/kubetee-workspace \
     && install -d -m 0755 /opt/kubetee-workspace/share \
     && ls -A / > /opt/kubetee-workspace/share/rootfs-entries
 RUN /opt/fabric/bin/python - <<'EOF'
