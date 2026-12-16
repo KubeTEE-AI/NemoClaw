@@ -116,7 +116,8 @@ check_denials() {
   report_of "$1" | python3 -c '
 import json, sys
 report = json.loads(sys.stdin.read())
-for check in ("list_control", "read_status", "run_restic", "read_parent_environ", "open_parent_memory"):
+for check in ("list_control", "read_status", "run_restic", "read_parent_environ",
+              "open_parent_memory", "create_in_shm"):
     assert report[check] == "denied: PermissionError", (check, report[check])
 assert report["parent_core_limit"] == ["0", "0"], report["parent_core_limit"]
 assert report["own_core_limit"] == ["0", "0"], report["own_core_limit"]
@@ -147,9 +148,8 @@ agent=(run -- /opt/fabric/bin/python -I /test/agent.py /tmp)
 
 step "the image runs its agent through kubetee-workspace"
 docker run --rm --entrypoint /opt/kubetee-workspace/bin/restic "$image" version
-docker run --rm --entrypoint /bin/sh "$image" -c \
-  "test \$(grep -c '^TEST_BUILD = ' $program) = 1 && grep -qx 'TEST_BUILD = False' $program" \
-  || fail "the image's program is not the shipped build"
+docker run --rm -v "$here:/test:ro" --entrypoint /opt/fabric/bin/python "$image" \
+  -I /test/check_shipped.py "$program" || fail "the image's program is not the shipped build"
 docker run --rm --entrypoint /bin/cat "$image" /opt/nemoclaw/runtime.json | python3 -c '
 import json, sys
 runtime = json.load(sys.stdin)

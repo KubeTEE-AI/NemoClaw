@@ -115,6 +115,9 @@ def main():
         "parent_core_limit": core_limit(parent),
         "own_core_limit": core_limit(os.getpid()),
         "write_workspace": attempt(lambda: (workspace / ".probe").write_text("probe")),
+        "create_in_shm": attempt(
+            lambda: (control.parent / f"agent-probe-{os.getpid()}").write_text("probe")
+        ),
     }
     (workspace / ".probe").unlink(missing_ok=True)
     stopping = []

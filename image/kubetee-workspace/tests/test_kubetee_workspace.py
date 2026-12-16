@@ -13,8 +13,10 @@ ignores those variables.
 
 import ast
 import atexit
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -50,6 +52,7 @@ if _source.count(_SHIPPED_LINE) != 1:
 TEST_PROGRAM.write_text(_source.replace(_SHIPPED_LINE, "\nTEST_BUILD = True\n"))
 kw = _load("kubetee_workspace_test_build", TEST_PROGRAM)
 shipped = _load("kubetee_workspace", PROGRAM)
+check_shipped = _load("check_shipped", HERE / "check_shipped.py")
 
 LANDLOCK = kw.landlock_abi() >= 1
 if os.environ.get("KUBETEE_TEST_REQUIRE_LANDLOCK") == "1" and not LANDLOCK:
@@ -336,6 +339,30 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(tested.home, Path("/tmp/elsewhere"))
         self.assertFalse(tested.confine)
 
+    def test_the_build_check_accepts_only_the_shipped_program(self):
+        source = PROGRAM.read_text()
+        self.assertIsNone(check_shipped.problem(source))
+        self.assertIsNotNone(check_shipped.problem(TEST_PROGRAM.read_text()))
+        variants = {
+            "no spaces": source + "\nTEST_BUILD=True\n",
+            "annotated": source + "\nTEST_BUILD: bool = True\n",
+            "indented": source + "\nif True:\n    TEST_BUILD = True\n",
+            "augmented": source + "\nTEST_BUILD |= True\n",
+            "in a function": source + "\ndef f():\n    global TEST_BUILD\n    TEST_BUILD = 1\n",
+            "by name": source + '\nglobals()["TEST_BUILD"] = True\n',
+            "walrus": source + "\n(TEST_BUILD := True)\n",
+            "loop": source + "\nfor TEST_BUILD in (True,):\n    pass\n",
+            "import": source + "\nfrom os import sep as TEST_BUILD\n",
+            "attribute": source + "\nsys.modules[__name__].TEST_BUILD = True\n",
+            "true": source.replace("\nTEST_BUILD = False\n", "\nTEST_BUILD = True\n"),
+            "zero": source.replace("\nTEST_BUILD = False\n", "\nTEST_BUILD = 0\n"),
+        }
+        for name, variant in variants.items():
+            with self.subTest(name):
+                self.assertIsNotNone(check_shipped.problem(variant))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(check_shipped.main(["check_shipped.py", str(PROGRAM)]), 0)
+
     def test_the_shipped_program_uses_its_own_control_directory(self):
         fixture = Fixture(self)
         run = fixture.start()
@@ -612,6 +639,7 @@ class SupervisorTest(unittest.TestCase):
                 "run_restic",
                 "read_parent_environ",
                 "open_parent_memory",
+                "create_in_shm",
             ):
                 self.assertEqual(report[check], DENIED, check)
         self.assertEqual(report["write_workspace"], "allowed")
@@ -895,6 +923,53 @@ class SupervisorTest(unittest.TestCase):
         self.assertEqual(set(report["workspace"]), {"kept.txt"})
         second.stop()
 
+    def test_a_move_that_fails_part_way_is_refused_until_restart(self):
+        if os.getuid() == 0:
+            self.skipTest("root ignores the directory permission this test relies on")
+        fixture = Fixture(self)
+        first = fixture.start()
+        first.wait_state("awaiting_credentials")
+        self.assertEqual(first.unlock(create=True).returncode, 0)
+        wait_for(first.reports, what="the first agent")
+        (fixture.sandbox / "a.txt").write_text("moved first\n")
+        (fixture.sandbox / "z-locked").mkdir()
+        (fixture.sandbox / "z-locked" / "b.txt").write_text("moved last\n")
+        self.assertEqual(first.cli("snapshot", "--wait").returncode, 0)
+        first.stop()
+
+        # Entries move in name order; a directory the sandbox user cannot
+        # write stops the move after a.txt.
+        fixture.wipe_sandbox()
+        locked = fixture.sandbox / "z-locked"
+        locked.mkdir()
+        locked.chmod(0o500)
+        self.addCleanup(locked.chmod, 0o700)
+        second = fixture.start()
+        second.wait_state("awaiting_credentials")
+        result = second.unlock()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(kw.RESTORE_INCOMPLETE, result.stderr)
+        self.assertEqual((fixture.sandbox / "a.txt").read_text(), "moved first\n")
+        self.assertFalse((locked / "b.txt").exists())
+        self.assertFalse([path for path in fixture.sandbox.iterdir() if STAGING in path.name])
+        for refused in (second.unlock(), second.cli("start-empty")):
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn(kw.RESTORE_INCOMPLETE, refused.stderr)
+        self.assertEqual(second.state(), "awaiting_credentials")
+        self.assertEqual(second.reports(), [])
+        backups = len([call for call in fixture.calls() if call["command"] == "backup"])
+        self.assertEqual(second.stop(), 0)
+        after = len([call for call in fixture.calls() if call["command"] == "backup"])
+        self.assertEqual(after, backups, "a partly restored workspace was saved")
+
+        locked.chmod(0o700)
+        third = fixture.start()
+        third.wait_state("awaiting_credentials")
+        restored = third.unlock()
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.assertEqual((locked / "b.txt").read_text(), "moved last\n")
+        third.stop()
+
     def test_two_sandboxes_on_one_repository_are_reported(self):
         fixture = Fixture(self)
         slow = {"KUBETEE_WORKSPACE_INTERVAL_SECONDS": "300"}
@@ -987,6 +1062,23 @@ class SupervisorTest(unittest.TestCase):
         check = run.cli("status", "--check")
         self.assertEqual(check.returncode, 2)
         self.assertIn("ended without recording it, in state running", check.stdout)
+
+    def test_restic_stops_when_the_wrapper_dies(self):
+        fixture = Fixture(self)
+        run = fixture.start()
+        run.wait_state("awaiting_credentials")
+        self.assertEqual(run.unlock(create=True).returncode, 0)
+        wait_for(run.reports, what="the agent")
+        before = len(fixture.calls())
+        fixture.behave(backup={"delay": 60})
+        backup = wait_for(
+            lambda: [call for call in fixture.calls()[before:] if call["command"] == "backup"],
+            20,
+            "a timer save",
+        )[0]
+        self.assertFalse(process_gone(backup["pid"]))
+        run.kill()
+        wait_for(lambda: process_gone(backup["pid"]), 15, "restic to stop")
 
     def test_an_unexpected_error_stops_the_agent_and_is_reported(self):
         fixture = Fixture(self)

@@ -255,6 +255,23 @@ def prctl(option, value=0):
     return result, ctypes.get_errno()
 
 
+def dies_with_this_process():
+    """A preexec_fn: the child gets SIGTERM when this process ends.
+
+    If this process has already ended by the time the child runs it, the child
+    exits at once. This program has a single thread, which the signal follows.
+    """
+    parent = os.getpid()
+    _libc()
+
+    def arm():
+        prctl(_PR_SET_PDEATHSIG, signal.SIGTERM)
+        if os.getppid() != parent:
+            os._exit(1)
+
+    return arm
+
+
 def harden():
     """Turn off core dumps for this process and what it starts.
 
@@ -779,9 +796,13 @@ class Restic:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                # restic holds the keys; it must not outlive this program.
+                preexec_fn=dies_with_this_process(),
             )
-        except OSError as error:
-            raise WorkspaceError(f"cannot run restic: {error.strerror or error}") from None
+        except (OSError, subprocess.SubprocessError) as error:
+            raise WorkspaceError(
+                f"cannot run restic: {getattr(error, 'strerror', None) or error}"
+            ) from None
         out, err = process.stdout.fileno(), process.stderr.fileno()
         output = {out: bytearray(), err: bytearray()}
         errors = output[err]
@@ -1013,6 +1034,10 @@ class Supervisor:
                 raise WorkspaceError(
                     f"the workspace is {self.state}; restart the sandbox to use other credentials"
                 )
+            except WorkspaceError as error:
+                # Redact while these credentials are still known: the answer
+                # is written after they are forgotten.
+                raise WorkspaceError(redact(error), reason=error.reason) from None
             finally:
                 self.reset_redactions()
         if kind == "start-empty":
@@ -1275,14 +1300,6 @@ class Supervisor:
 
     def start_agent(self):
         command = [sys.executable, "-I", os.path.abspath(__file__), "_confine", "--", *self.command]
-        parent = os.getpid()
-        _libc()
-
-        def die_with_the_supervisor():
-            prctl(_PR_SET_PDEATHSIG, signal.SIGTERM)
-            if os.getppid() != parent:
-                os._exit(1)
-
         # The credentials never enter this process's environment, so the agent
         # gets that environment unchanged.
         try:
@@ -1290,7 +1307,7 @@ class Supervisor:
                 command,
                 env=dict(os.environ),
                 close_fds=True,
-                preexec_fn=die_with_the_supervisor,
+                preexec_fn=dies_with_this_process(),
             )
         except (OSError, subprocess.SubprocessError) as error:
             self.failure = f"cannot start the agent: {error}"
