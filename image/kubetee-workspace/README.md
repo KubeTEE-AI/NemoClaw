@@ -175,6 +175,8 @@ downloads by SHA-256, and the image build checks them again against
   before it starts, wrong keys and storage errors leave it waiting, and no key
   reaches a log, the status, restic's command line, the agent or the workspace.
   Run it on Linux with `python3 -I image/kubetee-workspace/tests/test_kubetee_workspace.py`.
+- `tests/check_policy.py policy-example.yaml` checks that the policy example is
+  the image's default policy plus the one storage rule for restic.
 - `tests/integration.sh IMAGE VERSITYGW` runs the built image against a local
   S3 server over TLS: save, remove the sandbox without a save at stop, start a
   new one, restore, and check that the storage holds no plaintext.

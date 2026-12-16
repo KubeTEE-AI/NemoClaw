@@ -134,6 +134,13 @@ jobs:
             ruff format --no-cache --diff image/kubetee-workspace'
       - name: Check the integration script
         run: shellcheck --severity=warning image/kubetee-workspace/tests/integration.sh
+      - name: Check the sandbox policy example
+        run: |
+          python_image=$(sed -n 's/^ARG PYTHON_IMAGE=//p' image/fabric/Dockerfile)
+          docker run --rm -v "$PWD/image/kubetee-workspace:/src:ro" "$python_image" sh -c '
+            printf "%s\n" "PyYAML==6.0.5 --hash=sha256:33a42822785818bfb7622680a044ac602ff6552c4fd42b126d6ffeee0829e041" > /tmp/yaml.txt
+            python3 -m pip install --quiet --no-cache-dir --root-user-action=ignore --require-hashes -r /tmp/yaml.txt
+            python3 -I /src/tests/check_policy.py /src/policy-example.yaml'
       - name: Test the state machine, with Landlock
         run: |
           python_image=$(sed -n 's/^ARG PYTHON_IMAGE=//p' image/fabric/Dockerfile)

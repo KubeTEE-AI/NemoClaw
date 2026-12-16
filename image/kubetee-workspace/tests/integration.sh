@@ -134,19 +134,10 @@ assert runtime["command"][0] == "/opt/kubetee-workspace/bin/kubetee-workspace", 
 assert "/dev/shm" in runtime["policy"]["filesystem_policy"]["read_write"], runtime
 '
 
-step "the policy example parses and names the installed restic"
-docker run --rm -i --entrypoint /opt/fabric/bin/python "$image" -c '
-import os, sys, yaml
-policy = yaml.safe_load(sys.stdin)
-filesystem = policy["filesystem_policy"]
-assert {"/sandbox", "/tmp", "/dev/shm"} <= set(filesystem["read_write"]), filesystem
-assert policy["landlock"]["compatibility"] == "hard_requirement", policy["landlock"]
-assert policy["process"] == {"run_as_user": "10001", "run_as_group": "10001"}, policy["process"]
-rule = policy["network_policies"]["workspace_storage"]
-assert rule["endpoints"] == [{"host": "s3.hippius.com", "port": 443, "tls": "skip"}], rule
-assert [binary["path"] for binary in rule["binaries"]] == ["/opt/kubetee-workspace/bin/restic"], rule
-assert os.access(rule["binaries"][0]["path"], os.X_OK)
-' <"$here/../policy-example.yaml"
+step "the restic that the policy example allows is the one installed"
+allowed=$(sed -n 's/^ *- path: *//p' "$here/../policy-example.yaml")
+[ "$allowed" = /opt/kubetee-workspace/bin/restic ] || fail "the policy example allows $allowed"
+docker run --rm --entrypoint "$allowed" "$image" version >/dev/null
 
 step "first start: the agent waits for credentials"
 start_sandbox first "${agent[@]}"
