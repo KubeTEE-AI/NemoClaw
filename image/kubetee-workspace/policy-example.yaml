@@ -28,6 +28,8 @@ network_policies:
         # restic signs its own requests, so OpenShell relays the TLS connection
         # without terminating it: restic checks the storage provider's own
         # certificate, and OpenShell's proxy never sees the requests in clear.
+        # In exchange the proxy does not inspect or audit them, and restic can
+        # reach any bucket on this host.
         tls: skip
     binaries:
       - path: /opt/kubetee-workspace/bin/restic
