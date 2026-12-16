@@ -264,7 +264,9 @@ assert {"project/notes.txt", "project/data.bin", "project/later.txt"} <= seen, s
 check_denials second
 
 step "the program cannot dump core and its environment is closed to other processes"
-[ "$(in_sandbox second stat -c %u /proc/1)" = 0 ] || fail "the program's /proc entry is not root-owned"
+# The kernel gives the files of a non-dumpable process's /proc/PID to root.
+[ "$(in_sandbox second stat -c %u /proc/1/environ)" = 0 ] \
+  || fail "the program's /proc/1/environ is not root-owned"
 if in_sandbox second cat /proc/1/environ >/dev/null 2>&1; then
   fail "another process of the same user read the program's environment"
 fi
