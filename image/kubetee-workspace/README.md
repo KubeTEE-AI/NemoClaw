@@ -176,8 +176,9 @@ partly restored. `kubetee-workspace` then refuses both `unlock` and
 | `stopping`, `stopped` | The sandbox is stopping, with a last snapshot if time allows. |
 | `failed` | `kubetee-workspace` could not start, for example without Landlock, or met an unexpected error, after which it stopped the agent. The reason is in `status` and the sandbox log. |
 
-If `kubetee-workspace` itself ends, the kernel sends the agent `SIGTERM`, so the
-agent does not go on running with nothing saving its work.
+If `kubetee-workspace` itself ends, the kernel sends the agent and any running
+restic `SIGTERM`. The agent does not go on running with nothing saving its work,
+and restic does not go on holding the keys.
 
 ## Sandbox policy
 
@@ -206,10 +207,18 @@ refused, and saving would fail.
 The image's default policy also makes `/dev/shm` writable, where
 `kubetee-workspace` keeps its request and status files in memory. That applies
 to every sandbox started from this image with its default policy, whether or not
-it uses workspace saving. The agent can write elsewhere in `/dev/shm` too, but
-not in `kubetee-workspace`'s directory.
+it uses workspace saving. The agent's Landlock layer has no rule for `/dev/shm`
+itself, so the agent cannot create files there; the tests check this. Processes
+outside the agent's layer, such as a shell you open with `openshell sandbox
+exec`, can.
 
 ## How the keys are kept from the agent
+
+This protects the keys from the agent. Processes you start in the sandbox
+yourself, such as a shell through `openshell sandbox exec`, run as the same user
+outside the agent's Landlock layer, so they are outside this protection: they
+cannot read `kubetee-workspace`'s `/proc/PID/environ`, but while a snapshot or
+restore runs they can read restic's, which holds the keys.
 
 - `unlock` hands the keys to `kubetee-workspace` in a request file in
   `/dev/shm/kubetee-workspace`, a memory filesystem directory only the sandbox
@@ -223,18 +232,21 @@ not in `kubetee-workspace`'s directory.
   lists or reads that directory, runs restic, or opens `/proc/PID/environ` or
   `/proc/PID/mem` of `kubetee-workspace` or of a running restic.
 - Every `kubetee-workspace` command sets its core file limit to 0 and makes
-  itself non-dumpable before it reads a key, so it never writes a core file. The
-  kernel then also refuses other processes of the sandbox user, not only the
-  agent, its `/proc/PID/environ`. restic and the agent inherit the core file
-  limit of 0, which they cannot raise, so neither writes a core file either. The
-  tests check each of these.
+  itself non-dumpable before it reads a key. A process that is not dumpable gets
+  no core dump, and the kernel also refuses other processes of the sandbox user,
+  not only the agent, its `/proc/PID/environ`. restic and the agent inherit the
+  core file limit of 0, which they cannot raise. Where the kernel's
+  `core_pattern` names a file, that limit means no core file. A `core_pattern`
+  that pipes to a helper program ignores the limit: the kernel hands the core of
+  a crashing restic or agent to that helper, which runs outside the sandbox. The
+  tests check the dumpable flag, the limits and the refused `/proc/PID/environ`,
+  not a core pattern.
 - Where the kernel has no Landlock, `kubetee-workspace` refuses to start the
   agent and enters `failed`. The tests check this by simulating such a kernel.
 - From Landlock ABI 6 (Linux 6.12) the layer also keeps the agent from
   signalling `kubetee-workspace` and restic. On an older kernel the agent could
-  stop or kill them, which halts saving but writes no core file. `status`
-  shows which applies, and `status --check` reports a `kubetee-workspace` that
-  ended.
+  stop or kill them, which halts saving. `status` shows which applies, and
+  `status --check` reports a `kubetee-workspace` that ended.
 - `unlock` refuses to read keys from a terminal once an agent has run, as the
   agent could open that terminal, and takes them only through a pipe.
   `kubetee-workspace` enforces the same rule on each request it receives.
@@ -268,9 +280,9 @@ downloads by SHA-256, and the image build checks them again against
 
 The program sets `TEST_BUILD = False`. The tests run a copy that sets
 `TEST_BUILD = True`, and only such a copy takes its paths and confinement from
-`KUBETEE_TEST_*` variables. The image build refuses a program that does not set
-`TEST_BUILD = False`, and the tests check that the program ignores those
-variables.
+`KUBETEE_TEST_*` variables. The image build runs `tests/check_shipped.py`, which
+refuses a program that binds `TEST_BUILD` anywhere but one `TEST_BUILD = False`
+at module level, and the tests check that the program ignores those variables.
 
 - `tests/test_kubetee_workspace.py` tests the program with Landlock, a
   stand-in restic and a stand-in agent:
@@ -278,9 +290,10 @@ variables.
     starts;
   - a missing repository, a wrong prefix or bucket, a wrong key and storage
     errors leave the workspace waiting, and only `--create` makes a repository;
-  - a failed restore leaves the workspace unchanged;
+  - a failed restore leaves the workspace unchanged, and a move into place that
+    fails part way refuses `unlock` and `start-empty` until a restart;
   - failed snapshots and a second writer are reported;
-  - the agent is stopped when the program fails or dies;
+  - the agent is stopped when the program fails or dies, and so is restic;
   - the agent gets the refusals listed above;
   - no key reaches a log, the status, restic's command line, the agent or the
     workspace.

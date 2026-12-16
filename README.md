@@ -106,7 +106,7 @@ You keep the keys:
 
    The workspace is restored from the newest snapshot, `unlock` prints which one, the agent starts, and the workspace is saved every 5 minutes.
    The first time, `unlock` asks you to type `create` before it makes a new, empty repository, so a mistyped bucket or prefix does not silently start you on an empty workspace.
-   `kubetee-workspace` keeps your keys in its own memory and hands them only to restic. The agent runs under an extra Landlock layer, and the tests check that it cannot read them.
+   `kubetee-workspace` keeps your keys in its own memory and hands them only to restic. The agent runs under an extra Landlock layer, and the tests check that it cannot read them. Processes you start in the sandbox yourself, such as an exec shell, are outside that layer and can read a running restic's keys.
 4. Check progress with `kubetee-workspace status`, run the same way. `status --check` exits with status 2 when saving needs attention.
 
 Use one repository for one sandbox at a time, and expect to lose what changed since the last snapshot if the sandbox is killed.
