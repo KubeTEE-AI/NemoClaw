@@ -231,6 +231,15 @@ jobs:
       - name: Record what the image holds
         run: |
           upstream=$(sed -n 's/^ARG HERMES_IMAGE=//p' image/fabric/Dockerfile)
+          # The Node.js that runs is the one NODE_IMAGE names, and the only one.
+          run=(docker run --rm --network none --user 0 --entrypoint)
+          node=$("${run[@]}" /usr/local/bin/node nc-fabric:hermes --version)
+          nodes=$("${run[@]}" find nc-fabric:hermes / -xdev -type f -name node -perm -u+x)
+          pinned=$(sed -n 's/^ARG NODE_IMAGE=node:\([0-9.]*\)-.*/v\1/p' image/fabric/Dockerfile)
+          if [ "$node" != "$pinned" ] || [ "$nodes" != /usr/local/bin/node ]; then
+            echo "Node.js $node at $nodes; expected only $pinned at /usr/local/bin/node" >&2
+            exit 1
+          fi
           {
             echo "### Hermes image, $ARCH"
             echo
@@ -238,6 +247,8 @@ jobs:
             echo "- Upstream Hermes image it copies from: \`$upstream\`"
             echo "- Local image ID: \`$(docker image inspect nc-fabric:hermes --format '{{.Id}}')\`"
             echo "- Size: $(docker image inspect nc-fabric:hermes --format '{{.Size}}') bytes"
+            echo "- Node.js: \`$node\`"
+            echo "- Node.js binaries: \`$nodes\`"
           } >> "$GITHUB_STEP_SUMMARY"
       # Pushing doesn't change a digest: Docker's containerd store pushes the
       # manifest it built.
