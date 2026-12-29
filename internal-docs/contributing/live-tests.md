@@ -154,7 +154,7 @@ Every scenario checks the same successful path:
 Failure, recovery, drift, export, and reapply behavior belong to the [HCL integration tests](integration-tests.md), which run against fixtures.
 The hosted cases make real hosted inference requests, which may incur charges.
 
-The workflows destroy each deployment in a separate step after success, failure, or cancellation only when `reports/processes.json` confirms shutdown with `stopped == true`. They upload outcome reports with the destroy receipt.
+The workflows run state-based destroy in a separate step after success, failure, or cancellation only when `reports/processes.json` confirms graceful shutdown with `stopped == true`. They upload outcome reports with the destroy receipt.
 Requests, replies, command output, and credentials stay in the run's private `work` directory.
 CI / Bundle runs the selected hosted cases from Linux AMD64's test archive, bundle, and live images, except on a fork's pull request, and adds the GPU cases through Live / HCL, from the same artifacts, on `v1` pushes and manual runs; each case's document decides [where it runs](testing.md#live-suites), and the plan [selects the cases](testing.md#live-suites) a pull request affects. To run either set alone against a candidate, such as an OpenShell, Fabric, or agent image upgrade, run CI / Bundle by hand with `suite=hcl`, as [below](#dgx-station-and-spark-on-colossus), which builds the Linux bundle, test executables, and images and runs only the HCL cases, or run a case by hand as below.
 
@@ -173,7 +173,7 @@ Afterward, run `nemoclaw destroy --state-dir /absolute/path/to/new-run/deploymen
 
 ### DGX Station and Spark on Colossus
 
-CI / Bundle also runs on `copy-pr-bot`'s pushes to `pull-request/<number>`, as its `hardware` suite. Like main, it uses the bot's trusted-author admission rather than a maintainer/admin-only actor gate. Its plan verifies that the PR is open, non-draft, targets `v1`, and still has the copied head SHA, then uses `changes cases --base` to select affected GPU, Station, and qualified Spark cases. It builds only the Linux platforms those cases need, Linux AMD64 for the GPU cases and Linux ARM64 for Station and Spark, without their unit, contract, integration, and live suites, and calls Live / HCL with their artifacts. The Station and Spark cases are the rows of [`examples/scenarios.md`](../../examples/scenarios.md) that are on and whose platform is `STATION` or `SPARK`: the registry names each by its deployment ID in lowercase, such as `station-hermes`, deploys the row's example, and runs it on its platform's runner. A row's example selects only its case; the page and the scenario that the rows share select all of them, and shared changes select them through the existing dependency rules. Paused rows stay excluded, and selected Station and Spark jobs share one ARM64 build. A PR based on v1 before this suite was introduced must pick up the workflow change before its copied branch can trigger it.
+CI / Bundle also runs on `copy-pr-bot`'s pushes to `pull-request/<number>`, as its `hardware` suite. Like main, it uses the bot's trusted-author admission rather than a maintainer/admin-only actor gate. Its plan verifies that the PR is open, non-draft, targets `v1`, and still has the copied head SHA, then uses `changes cases --base` to select affected GPU, Station, Spark, and qualified RTX Spark cases. It builds only the Linux platforms those cases need, Linux AMD64 for the GPU cases and Linux ARM64 for Station and Spark, without their unit, contract, integration, and live suites, and calls Live / HCL with their artifacts. The Station, Spark, and RTX Spark cases are the rows of [`examples/scenarios.md`](../../examples/scenarios.md) that are on and whose platform is `STATION`, `SPARK`, or `RTXSPARKWSL2`: the registry names each by its deployment ID in lowercase, such as `station-hermes`, deploys the row's example, and runs it on its platform's runner. A row's example selects only its case; the page and the scenario that the rows share select all of them, and shared changes select them through the existing dependency rules. Paused rows stay excluded, and selected ARM64 hardware jobs share one build. A PR based on v1 before this suite was introduced must pick up the workflow change before its copied branch can trigger it.
 
 These runs report no `Test /` checks and are not merge requirements. When `copy-pr-bot` pushes a newer head to a `pull-request/<number>` branch, CI / Bundle cancels that branch's earlier run, including a hardware job that waits for a runner or runs on one. A draft conversion, a close, or a merge starts no run, so hardware jobs also recheck PR eligibility after queueing and before deployment. Runs for other pull requests, `v1` pushes, and manual runs are not cancelled. GitLab/Colorunner continues to own leases and replacement; CI does not provision hosts.
 
@@ -204,7 +204,25 @@ gh workflow run rust.yml --repo NVIDIA/NemoClaw --ref "pull-request/<number>" \
 
 For Spark Hermes alone, use `-f hcl-jobs=spark-hermes`. For both harnesses,
 use `-f hcl-jobs=spark-openclaw,spark-hermes`. Both cases use the catalog's
-Spark examples and the shared inference and cleanup scenario; dispatch remains manual.
+Spark examples and the shared inference and cleanup scenario; manual dispatch remains available.
+
+RTX Spark uses that same persistent-runner path in the ARM64 WSL2 guest, with
+`hcl-target=rtx-spark` and the shared `colossus-rtx-spark` label. Select
+`rtxsparkwsl2-openclaw`, `rtxsparkwsl2-hermes`, or both:
+
+```bash
+gh workflow run rust.yml --repo NVIDIA/NemoClaw --ref "pull-request/<number>" \
+  -f suite=hcl -f hcl-target=rtx-spark -f hcl-hosted=false \
+  -f hcl-jobs=rtxsparkwsl2-openclaw,rtxsparkwsl2-hermes
+```
+
+Use `--ref v1` after the change is merged. The PR branch must have the same
+trusted admission and current-head checks described above. Both qualified RTX
+cases join automatic changed-file selection alongside Station and Spark;
+manual dispatch remains available. Paused catalog rows stay excluded. Enabling
+a catalog row makes it selectable and does not establish live inference qualification. Both cases retain their pinned Qwen3.6
+35B-A3B NVFP4 examples and use the existing model lifecycle scenario and owned
+resource cleanup. They do not require the Nemotron model-cache helper.
 
 For a reviewer-requested extra case, dispatch CI / Bundle with `suite=hcl` on the PR's current admitted `pull-request/<number>` branch with that case ID in `hcl-jobs`. This starts an additional selection and leaves automatic selections intact. To preview an additive selection locally, use `changes cases --base origin/v1 --add CASE`; reviewed additions do not require an Advisor service.
 
@@ -229,11 +247,13 @@ The shared HCL workflow downloads CI / Bundle's Linux ARM64 bundle, test executa
 |---|---|---|
 | Station | `colossus-gb300` | `openclaw-dgx-station.yaml` or `hermes-dgx-station.yaml`, which select Nemotron 3.5 Super VL |
 | Spark | `colossus-gb10` | `openclaw-dgx-spark.yaml` or `hermes-dgx-spark.yaml`, retaining their pinned Nemotron 3 Super NVFP4 model and Spark memory settings |
+| RTX Spark | `colossus-rtx-spark` | `openclaw-windows-wsl2-rtx-spark.yaml` or `hermes-windows-wsl2-rtx-spark.yaml`, retaining their pinned Qwen3.6 35B-A3B NVFP4 model and WSL2 memory settings |
 
 Each case runs the QA plan's 005-DEPLOY as `005-DEPLOY-E2E`: a plan that adds no Docker object, apply, `READY` and then `391` from the agent, and destroy; independent Docker observations verify owned runtime cleanup. The uploaded reports include `results.json`, the QA team's run record for each deployment: test ID, run ID such as `STATION-HERMES-005-E2E`, commit, result, and run link. Record the E2E commit, job URL, actual runner identity, and uploaded identity, inference and cleanup outcomes. A successful run establishes that case on that host; it does not establish renewal or replacement readiness. Leave #13934 open until its remaining capacity acceptance criteria have evidence.
 
 Each attempt retains its bundle, executable, configuration and private state under `$HOME/.local/state/nemoclaw-ci/hcl/<run-id>-<attempt>-<case-id>/`. Published reports contain outcomes and candidate/UID/case identity only.
-After successful destroy and Docker verification, Station and Spark jobs remove
+A failed case also keeps there, in `deployment/diagnostics`, the last 32 KiB of each service container's log and the container's state, because the job's cleanup removes the containers; these files stay on the runner.
+After successful destroy and Docker verification, persistent hardware jobs remove
 that attempt's UID-labeled initializer containers, volumes, and networks.
 Both targets release any model-cache mount first; shared host model files remain.
 Failed teardown leaves resources for recovery. Later attempts use fresh UIDs and
@@ -247,13 +267,15 @@ minutes for commands to finish saving state. The dedicated Linux supervisor
 adopts and waits for orphaned workers, including those in separate process
 groups. It waits without sending another interrupt: the worker may already
 have received one through its original group or CLI parent, and a second can
-force OpenTofu to abandon its state save. Destroy runs only after the
-supervisor confirms shutdown in `reports/processes.json`. A forced stop or
-missing receipt leaves shutdown unconfirmed and preserves the run, except after
-a cancellation on Station or Spark. GitHub kills a cancelled step's shell within
-10 seconds, so the step ends the supervisor's whole session, and Destroy removes
-that attempt's UID-labeled containers and its gateway's sandbox containers,
-running ones included, in place of SDK destroy.
+force OpenTofu to abandon its state save. State-based destroy runs only after the supervisor confirms graceful shutdown
+(`stopped == true`) in `reports/processes.json`. On persistent hardware runners
+(Station, Spark, and RTX Spark), when graceful shutdown is unconfirmed, Destroy
+removes that attempt's UID-labeled containers and its gateway's sandbox
+containers, running ones included, in place of SDK destroy after either job
+cancellation—where GitHub kills a cancelled step's shell within 10 seconds and
+the step ends the supervisor's whole session—or a forced stop whose receipt
+confirms every owned process exited (`started == true` and `terminated == true`).
+A missing receipt or unconfirmed process termination preserves the run.
 
 Destroy, model-cache recovery, and retained-resource removal have limits of
 five, two, and one minute, respectively. Missing or invalid deployment state
@@ -261,35 +283,49 @@ produces a failed `reports/cleanup.json` with `state: unavailable`; it cannot
 establish successful cleanup. These checks preserve the original scenario
 failure and never remove another run's deployment to make a host available.
 
-For persistent Nemotron vLLM cases, host provisioning can install the root-owned
+For prioritized local vLLM cases, host provisioning installs the root-owned
 `/usr/local/libexec/colorunner-model-cache` helper. A successful cold run publishes
-its verified model files. Subsequent runs mount those files read-only into a
-fresh model volume; engine caches, status, credentials, and deployment state stay
-per run. Managed and external DGX setup install the helper. E2E cache eligibility
-is limited to pinned `nvidia/NVIDIA-Nemotron-*` repositories in the `super` service
-on `unix:///var/run/docker.sock`. Qwen, other models and engines, remote Docker,
-and multiple vLLM services keep their original paths. The RTX PRO 6000 lane is
-unchanged. The workflow does not configure host storage. Hosts without the
-helper keep the original acquisition path. The cache survives image replacement
-on an intact host, but does not provide cross-host persistence.
+verified model files. Subsequent runs mount those files read-only into a fresh
+model volume; status, credentials and deployment state stay per run. Eligibility
+covers pinned `nvidia/NVIDIA-Nemotron-*` repositories in the `super` service and
+`nvidia/Qwen3.6-35B-A3B-NVFP4` in the `qwen` service with hardware profile
+`rtx-spark`. Both require one vLLM service and local Docker at
+`unix:///var/run/docker.sock`. Other models, profiles, engines, remote Docker and
+multiple vLLM services keep their original acquisition paths. The RTX PRO 6000
+lane is unchanged. Hosts without the helper keep the original acquisition path.
+The public E2E workflow does not install privileged host software.
 
-RTX Spark is the separate ARM64 Windows/WSL target. Its Qwen3.6
-[example](../../examples/platforms/docker/vllm/rtx-spark-wsl2/openclaw-windows-wsl2-rtx-spark.yaml)
-uses the `qwen` service and keeps the original acquisition path rather than the `super`/Nemotron cache helper. When cache reuse is extended to RTX Spark, install the trusted helper
-inside its owned Linux guest with its Docker daemon. Automated rollout depends
-on authenticated Windows/WSL preparation and an RTX Spark E2E lane, neither of
-which this workflow enables. Track these prerequisites in
-[#14554](https://github.com/NVIDIA/NemoClaw/issues/14554) and
-[#13936](https://github.com/NVIDIA/NemoClaw/issues/13936). Qualify cache reuse and cleanup through WSL
-stop/start and Windows reboot before claiming RTX Spark readiness.
+The Nemotron cases also reuse the model server's engine caches: the kernels that vLLM
+compiles and its autotune results, in `/data/vllm-cache`. Before apply, the case
+copies what earlier successful cases kept in the `nemoclaw-ci-engine-cache` Docker
+volume into the `super` model volume that the helper created. After a
+successful scenario, it adds the files that this run compiled and never replaces
+a kept file. `reports/engine-cache.json` records both steps. The volume has one
+directory for each model revision and belongs to the runner's Docker engine.
+
+On RTX Spark, Colorunner installs the trusted helper inside the owned Ubuntu
+WSL2 guest after runtime verification. The model cache and recovery journal stay
+on that guest's Linux filesystem. Each deployment retains its own `qwen` volume,
+state and writable engine storage; only verified model files are mounted
+read-only. RTX Qwen does not reuse compiled kernels or autotune results between
+deployments. The cache survives replacement of containers and images on an intact
+guest filesystem. It does not provide cross-host persistence; replacing or
+reimaging the guest starts cold.
+
+Track RTX cache qualification in
+[#13936](https://github.com/NVIDIA/NemoClaw/issues/13936). Cache eligibility and
+helper installation do not establish live cache readiness. Qualify miss/hit,
+cancellation cleanup, WSL stop/start and Windows reboot with subsequent
+inference and cleanup before claiming those outcomes. Earlier RTX runs whose
+cache state was `unused` remain uncached application evidence.
 
 The case records cache availability and publication or release outcomes in
 `reports/model-cache.json`. Invalid entries fall back to acquisition before
 mounting; uncertain mount state fails the case. Cache-enabled attempts require a
 fresh reports directory so retries cannot overwrite pending recovery records.
 A separate always-run cleanup attempts mount recovery only after SDK destroy
-and independent Docker cleanup succeed, or after a cancelled attempt's forced
-container removal. A failed, cancelled, or timed-out
+and independent Docker cleanup succeed, or after a cancelled or forcibly
+terminated attempt's forced container removal. A failed, cancelled, or timed-out
 Destroy step preserves the mount for recovery. Its
 `reports/model-cache-cleanup.json` must confirm success. Recovery preserves live
 holders, container references, and mounts whose identity cannot be established.
@@ -343,7 +379,7 @@ destroy and independent Docker cleanup succeed, or through the verified
 pre-deployment recovery path above. Set `document` and `executable`
 to its original bound configuration and E2E executable. DGX retains them at
 `$run/case.yaml` and `$run/e2e`. RTX Spark recovery must run inside the same owned
-WSL guest once that lane is available:
+WSL guest:
 
 ```bash
 NEMOCLAW_HCL_PERSISTENT=true NEMOCLAW_HCL_CASE="$case_id" NEMOCLAW_HCL_RUN="$run" NEMOCLAW_HCL_DOCUMENT="$document" \
@@ -526,7 +562,7 @@ The stub also names a marker in the changed instructions, so each changed agent'
 In each new sandbox, the workspace and artifacts markers and the skills' hashes must be as before, and for Hermes, its kept native home, `/sandbox/artifacts/.fabric/state/nvidia.fabric.hermes/hermes`, must still hold the request that its first runtime answered and the prompt typed in its terminal UI, which shows that the terminal UI's turn ran on the runtime's Hermes home.
 `openshell sandbox list --ids` must list each new sandbox and not the old one, whose runtime ran in it.
 `tofu test` removes the caller's volumes after the case; `docker-dummy` checks that destroy keeps a caller's volume.
-Conversation continuity after a replacement is out of scope ([#14495](https://github.com/NVIDIA/NemoClaw/issues/14495)), and Fabric's [Hermes E2E test](https://github.com/NVIDIA/NeMo-Fabric/blob/1b200fa125a43168538a234be079c8510d75ccfb/tests/e2e/test_hermes_e2e.py#L450), not this case, checks that the next runtime loads a skill Hermes created with its own tools ([#14289](https://github.com/NVIDIA/NemoClaw/issues/14289)).
+Conversation continuity after a replacement is out of scope ([#14495](https://github.com/NVIDIA/NemoClaw/issues/14495)), and Fabric's [Hermes E2E test](https://github.com/NVIDIA/NeMo-Fabric/blob/d7416dba6d6e2c85b25a8b5da8144ab4e22396bc/tests/e2e/test_hermes_e2e.py#L450), not this case, checks that the next runtime loads a skill Hermes created with its own tools ([#14289](https://github.com/NVIDIA/NemoClaw/issues/14289)).
 The SDK, contract, and integration suites own the rest: which changes replace a sandbox, plan and apply agreement, the order in which the old runtime stops and the new one starts, and an unchanged apply after a replacement ([#14290](https://github.com/NVIDIA/NemoClaw/issues/14290)).
 
 ## Docker Gateway Isolation

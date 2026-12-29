@@ -117,6 +117,10 @@ Use the linked configuration's family README and the [shared run procedure](../R
 - [sandbox-placement.yaml](../platforms/kubernetes/sandbox-placement.yaml)
 - [published-route.yaml](../platforms/openshift/published-route.yaml)
 
+## qwen2.5:7b
+
+- [noca.yaml](../features/noca.yaml)
+
 ## qwen3.5:0.8b
 
 - [explicit-policy.yaml](../features/explicit-policy.yaml)
@@ -148,6 +152,7 @@ Use the linked configuration's family README and the [shared run procedure](../R
 - [multiple-models.yaml](../features/multiple-models.yaml)
 - [multiple-providers.yaml](../features/multiple-providers.yaml)
 - [multiple-sandboxes.yaml](../features/multiple-sandboxes.yaml)
+- [web-search-openclaw.yaml](../features/web-search-openclaw.yaml)
 - [web-search.yaml](../features/web-search.yaml)
 
 ## replace-with-supported-model

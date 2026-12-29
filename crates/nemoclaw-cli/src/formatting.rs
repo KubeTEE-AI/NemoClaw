@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
-    args::{Cli, Command, OutputFormat},
+    args::{Cli, Command, ExportFormat, OutputFormat},
     dispatch::CommandResult,
     style::{Palette, Tone},
 };
@@ -19,9 +19,22 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Output detail level shared across plan, apply, and error rendering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Detail {
+    /// Rail-aligned, high-level output used by `nemoclaw onboard`.
+    Concise,
+    /// Standard operator output used by `plan`, `apply`, and `destroy`.
+    Standard,
+    /// Full diagnostic output (`--verbose`).
+    Verbose,
+}
+
 /// Presentation context and mutation facts reported by the SDK.
 pub(crate) struct RenderContext {
     operation: &'static str,
+    detail: Detail,
+    deployment_name: Option<String>,
     mutation_started: Arc<AtomicBool>,
     warnings: Arc<Mutex<BTreeSet<String>>>,
     state_dir: PathBuf,
@@ -40,13 +53,63 @@ impl RenderContext {
             Command::Plan { file, .. } => ("Plan", file.clone()),
             Command::Apply { file, .. } => ("Apply", Some(file.clone())),
             Command::Destroy { .. } => ("Destroy", None),
-            Command::Compile { file, .. } => ("Compile", Some(file.clone())),
+            Command::Export {
+                file: Some(file), ..
+            } => ("Export", Some(file.clone())),
+            Command::Export {
+                format: ExportFormat::Hcl,
+                ..
+            } => ("Handover", None),
             Command::Export { .. } => ("Export", None),
             Command::Onboard { file, .. } => ("Onboard", file.clone()),
+            Command::Diagnostics { .. } => ("Diagnostics", None),
             Command::OpenShell { .. } => ("OpenShell", None),
         };
+        Self::for_operation(cli, operation, input)
+    }
+
+    pub(crate) fn for_operation(
+        cli: &Cli,
+        operation: &'static str,
+        input: Option<PathBuf>,
+    ) -> Self {
+        let detail = if cli.verbose {
+            Detail::Verbose
+        } else {
+            Detail::Standard
+        };
+        Self::with_detail(cli, operation, input, detail, None)
+    }
+
+    pub(crate) fn for_onboard(
+        cli: &Cli,
+        operation: &'static str,
+        input: PathBuf,
+        deployment_name: String,
+    ) -> Self {
+        let detail = if cli.verbose {
+            Detail::Verbose
+        } else {
+            Detail::Concise
+        };
+        Self::with_detail(cli, operation, Some(input), detail, Some(deployment_name))
+    }
+
+    pub(crate) fn is_concise(&self) -> bool {
+        self.detail == Detail::Concise
+    }
+
+    fn with_detail(
+        cli: &Cli,
+        operation: &'static str,
+        input: Option<PathBuf>,
+        detail: Detail,
+        deployment_name: Option<String>,
+    ) -> Self {
         Self {
             operation,
+            detail,
+            deployment_name,
             mutation_started: Arc::new(AtomicBool::new(false)),
             warnings: Arc::new(Mutex::new(BTreeSet::new())),
             input,
@@ -128,7 +191,11 @@ impl RenderContext {
 
     /// `nemoclaw OPERATION` with this deployment's state and bundle, on a
     /// file or, for `None`, on standard input, which the commands name `-`.
-    fn follow_up_command(&self, operation: &str, input: Option<&std::path::Path>) -> String {
+    pub(crate) fn follow_up_command(
+        &self,
+        operation: &str,
+        input: Option<&std::path::Path>,
+    ) -> String {
         let mut command = self.nemoclaw(operation);
         command.push(' ');
         match input {
@@ -165,21 +232,30 @@ pub(crate) fn render(
     match result {
         CommandResult::Export(document) => Ok(document.yaml()?),
         CommandResult::Compiled { output, files } => Ok(compiled(&output, &files)),
-        CommandResult::Authored { path, missing_credentials } => Ok(path
-            .map(|path| {
-                let mut text = authored(&path, context);
-                if !missing_credentials.is_empty() {
-                    text.push_str("\nCredential values are not saved in the deployment file. Missing in this environment:\n");
-                    for (name, stage) in missing_credentials {
-                        text.push_str(&format!("  {}: not set; {stage} will ask (hidden input on a terminal).\n", terminal_text(&name)));
-                    }
-                    text.push_str("Non-interactive runs require these environment variables. A set value is not proof that the endpoint accepts it.\n");
-                }
-                text
-            })
+        CommandResult::HandedOver { output, files } => Ok(handed_over(&output, &files, context)),
+        CommandResult::Authored { path } => Ok(path
+            .map(|path| authored(&path, context))
             .unwrap_or_default()),
         CommandResult::Operation(result) => match format {
             OutputFormat::Text => {
+                if context.detail == Detail::Concise
+                    && let Some(path) = context.input.as_deref()
+                {
+                    return Ok(match result.outcome {
+                        Outcome::Planned => render_onboard_plan(&result, path, context),
+                        Outcome::Succeeded => render_onboard_apply(
+                            context.deployment_name.as_deref().unwrap_or("your agent"),
+                            &result,
+                            path,
+                            context,
+                        ),
+                        Outcome::Destroyed => {
+                            let mut output = operation(&result, context);
+                            context.append_warnings(&mut output);
+                            output
+                        }
+                    });
+                }
                 let mut output = operation(&result, context);
                 context.append_warnings(&mut output);
                 Ok(output)
@@ -196,7 +272,7 @@ pub(crate) fn render(
     }
 }
 
-/// What `compile` wrote, and where to start.
+/// What an HCL export of a file wrote, and where to start.
 fn compiled(output: &std::path::Path, files: &[String]) -> String {
     let directory = terminal_text(&output.display().to_string());
     format!(
@@ -205,14 +281,20 @@ fn compiled(output: &std::path::Path, files: &[String]) -> String {
     )
 }
 
+/// What an HCL export of the deployment wrote and copied, and what to do with
+/// the state directory.
+fn handed_over(output: &std::path::Path, files: &[String], context: &RenderContext) -> String {
+    let directory = terminal_text(&output.display().to_string());
+    let state = terminal_text(&context.state_dir.display().to_string());
+    format!(
+        "Exported the deployment as an OpenTofu project in {directory}: wrote {}, and copied its OpenTofu state.\nDon't run apply or destroy against {state} any more; delete it once OpenTofu plans no changes in {directory}. {directory}/README.md covers providers, credentials, and teardown.\n",
+        files.join(", ")
+    )
+}
+
 /// The save confirmation, with commands that run as printed.
 fn authored(path: &std::path::Path, context: &RenderContext) -> String {
     let palette = context.output_palette;
-    let heading = format!(
-        "{} {}",
-        "Authored desired state:",
-        palette.paint(&terminal_text(&path.display().to_string()), Tone::Success)
-    );
     let plan = palette.paint(&context.follow_up_command("plan", Some(path)), Tone::Accent);
     let apply = palette.paint(
         &context.follow_up_command("apply", Some(path)),
@@ -220,7 +302,7 @@ fn authored(path: &std::path::Path, context: &RenderContext) -> String {
     );
     let note = palette.paint("Apply pulls images and starts containers.", Tone::Muted);
     format!(
-        "{heading}\n\nPreview the changes with plan, then apply them:\n\n  {plan}\n  {apply}\n\n{note}\n"
+        "  Preview the changes with plan, then apply them:\n\n    {plan}\n    {apply}\n\n  {note}\n"
     )
 }
 
@@ -340,6 +422,31 @@ pub(crate) fn resource_label(address: &str) -> String {
     terminal_text(&label)
 }
 
+/// Object names and subnet derived from the saved deployment.
+fn retained_objects(objects: &nemoclaw_sdk::RetainedObjects) -> String {
+    let mut lines = vec![format!("engine     {}", objects.engine)];
+    lines.extend(
+        objects
+            .volumes
+            .iter()
+            .map(|name| format!("volume     {name}")),
+    );
+    lines.extend(objects.networks.iter().map(|name| match &objects.subnet {
+        Some(subnet) => format!("network    {name}, configured subnet {subnet}"),
+        None => format!("network    {name}"),
+    }));
+    lines.extend(
+        objects
+            .containers
+            .iter()
+            .map(|name| format!("container  {name}")),
+    );
+    lines
+        .iter()
+        .map(|line| format!("      {}\n", terminal_text(line)))
+        .collect()
+}
+
 fn action_label(actions: &[String]) -> String {
     if actions.is_empty() {
         "unspecified action".into()
@@ -403,7 +510,7 @@ fn operation(result: &OperationResult, context: &RenderContext) -> String {
         );
         if result.changes.is_empty() {
             summary.push_str(if result.outcome == Outcome::Destroyed {
-                "Nothing to remove. Retained data unchanged.\n"
+                "Nothing to remove.\n"
             } else {
                 "No resource changes.\n"
             });
@@ -590,6 +697,18 @@ fn operation(result: &OperationResult, context: &RenderContext) -> String {
             if context.verbose && label != *resource {
                 output.push_str(&format!("    {}\n", terminal_text(resource)));
             }
+            if let Some(objects) = result.expected_retained_objects.get(resource) {
+                output.push_str("    Expected objects from saved configuration (unverified)\n");
+                output.push_str(&retained_objects(objects));
+            }
+        }
+        if !result.expected_retained_objects.is_empty() {
+            output.push_str(&format!(
+                "\nIf the network still exists, it reserves its subnet. To check which objects remain, refer to {}.\n",
+                terminal_text(&nemoclaw_sdk::documentation_url(
+                    "docs/build-deploy/state.md#finding-retained-docker-objects"
+                ))
+            ));
         }
     }
     if matches!(context.operation, "Destroy" | "Destroy plan")
@@ -663,6 +782,236 @@ fn operation(result: &OperationResult, context: &RenderContext) -> String {
     if result.outcome == Outcome::Succeeded {
         output.push_str("\nModel and agent responses were not tested.\n");
     }
+    output
+}
+
+/// Concise, rail-aligned plan summary for `nemoclaw onboard` (non-verbose).
+/// Mentions the saved configuration and state directory without exposing
+/// OpenTofu internals or repeating the credential note from the receipt.
+pub(crate) fn render_onboard_plan(
+    result: &OperationResult,
+    output_path: &std::path::Path,
+    context: &RenderContext,
+) -> String {
+    let palette = context.output_palette;
+    let rail = palette.paint("│", Tone::Muted);
+    let diamond = palette.paint("◇", Tone::Accent);
+    let label = |text: &str| palette.paint(&format!("{text:<9}"), Tone::Muted);
+    let summary = if result.changes.is_empty() {
+        "No changes needed".to_owned()
+    } else {
+        let mut parts = Vec::new();
+        if result.changes.iter().any(|change| {
+            matches!(
+                change.resource.as_str(),
+                "docker_container.managed_gateway_runtime" | "openshell_podman_gateway.runtime"
+            )
+        }) {
+            parts.push("gateway");
+        }
+        if result
+            .changes
+            .iter()
+            .any(|change| change.resource.starts_with("openshell_sandbox."))
+        {
+            parts.push("sandbox");
+        }
+        if result
+            .changes
+            .iter()
+            .any(|change| change.resource.starts_with("fabric_agent."))
+        {
+            parts.push("agent");
+        }
+        if result.changes.iter().any(|change| {
+            change
+                .resource
+                .starts_with("docker_container.inference_service_")
+                || change
+                    .resource
+                    .starts_with("docker_container.ollama_service_")
+        }) {
+            parts.push("local model service");
+        }
+        let count = result.changes.len();
+        let plural = if count == 1 { "" } else { "s" };
+        if parts.is_empty() {
+            format!("Ready to apply ({count} resource{plural})")
+        } else {
+            let joined = match parts.as_slice() {
+                [only] => (*only).to_owned(),
+                [first, second] => format!("{first} and {second}"),
+                many => format!(
+                    "{}, and {}",
+                    many[..many.len() - 1].join(", "),
+                    many[many.len() - 1]
+                ),
+            };
+            format!("Will start {joined} ({count} resource{plural})")
+        }
+    };
+    let mut output = format!(
+        "  {rail}\n  {diamond} {} {summary}\n  {diamond} {} {} (state: {})\n",
+        label("Plan"),
+        label("Config"),
+        terminal_text(&output_path.display().to_string()),
+        terminal_text(&context.state_dir.display().to_string()),
+    );
+    context.append_warnings(&mut output);
+    output
+}
+
+/// Concise, rail-aligned apply status for `nemoclaw onboard` (non-verbose),
+/// without repeating the access commands when an interactive selector follows.
+pub(crate) fn render_onboard_apply_summary(
+    name: &str,
+    result: &OperationResult,
+    output_path: &std::path::Path,
+    context: &RenderContext,
+) -> String {
+    let palette = context.output_palette;
+    let rail = palette.paint("│", Tone::Muted);
+    let dot = palette.paint("●", Tone::Success);
+    let diamond = palette.paint("◇", Tone::Accent);
+    let label = |text: &str| palette.paint(&format!("{text:<9}"), Tone::Muted);
+    let name = terminal_text(name);
+    let elapsed = duration(context.started.elapsed());
+    let mut output = format!(
+        "  {rail}\n  {dot} {name} is running ({elapsed})\n  {diamond} {} {} (state: {})\n",
+        label("Config"),
+        terminal_text(&output_path.display().to_string()),
+        terminal_text(&context.state_dir.display().to_string()),
+    );
+    if let Some(connection) = &result.connection {
+        let gateway = connection
+            .gateway_endpoint
+            .as_deref()
+            .map(terminal_text)
+            .unwrap_or_else(|| "not published (use port forward)".into());
+        output.push_str(&format!(
+            "  {diamond} {} {gateway} · workspace {}\n",
+            label("Gateway"),
+            terminal_text(&connection.workspace),
+        ));
+    }
+    context.append_warnings(&mut output);
+    output
+}
+
+/// Interactive access commands (`Terminal`, `Dashboard`, `Shell`, or fallback
+/// `Invoke`) printed when the user chooses to exit and connect later.
+pub(crate) fn render_onboard_access_commands(
+    name: &str,
+    result: &OperationResult,
+    context: &RenderContext,
+) -> String {
+    use nemoclaw_sdk::SignIn;
+    let palette = context.output_palette;
+    let name = terminal_text(name);
+    let osh = terminal_text(&format!("{} --", context.nemoclaw("osh")));
+    let unavailable = result
+        .connection
+        .as_ref()
+        .and_then(|connection| connection.openshell_cli_unavailable.as_deref());
+    let mut output = String::new();
+    if let Some(reason) = unavailable {
+        output.push_str(&format!(
+            "\n  Bundled OpenShell access unavailable: {}.\n  For standalone access, see {}.\n",
+            terminal_text(reason),
+            documentation_url(
+                "docs/agents-inference/interfaces.md#selecting-a-standalone-cli-for-bearer-token-gateways"
+            ),
+        ));
+    } else if !result.interfaces.is_empty() {
+        output.push_str(&format!("\n  Start using {name}:\n"));
+        // Show direct terminal UIs first (no port forward or token needed),
+        // then browser dashboards / HTTP interfaces, then sandbox shell.
+        for access in result
+            .interfaces
+            .iter()
+            .filter(|access| access.terminal.is_some())
+        {
+            let sandbox = terminal_text(&access.sandbox);
+            let interface = terminal_text(&access.interface);
+            if let Some(command) = &access.terminal {
+                let token_note = if access.sign_in == SignIn::TerminalCommand {
+                    ""
+                } else {
+                    " (replace TOKEN with the token below)"
+                };
+                output.push_str(&format!(
+                    "    Terminal ({sandbox}/{interface}):\n      {}{token_note}\n",
+                    palette.paint(
+                        &format!(
+                            "{osh} sandbox exec -n {sandbox} --tty -- {}",
+                            terminal_text(command)
+                        ),
+                        Tone::Accent
+                    ),
+                ));
+            }
+        }
+        for access in result.interfaces.iter().filter(|access| {
+            access.port.is_some() && (access.interface != "terminal" || access.terminal.is_none())
+        }) {
+            let sandbox = terminal_text(&access.sandbox);
+            let interface = terminal_text(&access.interface);
+            if let Some(port) = access.port {
+                output.push_str(&format!(
+                    "    Dashboard ({sandbox}/{interface} on port {port}):\n      Forward:  {}\n",
+                    palette.paint(
+                        &format!(
+                            "{osh} forward service {sandbox} --target-port {port} --local 127.0.0.1:{port}"
+                        ),
+                        Tone::Accent
+                    ),
+                ));
+                if let Some(path) = &access.token_path {
+                    output.push_str(&format!(
+                        "      Token:    {osh} sandbox exec -n {sandbox} --no-tty -- cat {}\n",
+                        terminal_text(path),
+                    ));
+                }
+                match access.sign_in {
+                    SignIn::TokenInUrlFragment => output.push_str(&format!(
+                        "      Open:     http://127.0.0.1:{port}/#token=TOKEN (replace TOKEN with the token)\n"
+                    )),
+                    SignIn::BearerToken => output.push_str(
+                        "      Auth:     send Authorization: Bearer TOKEN\n",
+                    ),
+                    SignIn::None => {
+                        output.push_str(&format!("      Open:     http://127.0.0.1:{port}\n"))
+                    }
+                    SignIn::TerminalCommand | SignIn::AdapterDocumented => {}
+                }
+            }
+        }
+        if let Some(sandbox) = result.agents.keys().next() {
+            let sandbox = terminal_text(sandbox);
+            output.push_str(&format!(
+                "    Shell:\n      {}\n",
+                palette.paint(
+                    &format!("{osh} sandbox connect {}", shell_argument(&sandbox)),
+                    Tone::Accent
+                ),
+            ));
+        }
+    } else if !result.agents.is_empty() {
+        output.push_str(&agent_invocation(result, false, &osh));
+    }
+    output
+}
+
+/// Concise, rail-aligned apply summary for `nemoclaw onboard` (non-verbose),
+/// leading with interactive ways to start using the deployed agent.
+pub(crate) fn render_onboard_apply(
+    name: &str,
+    result: &OperationResult,
+    output_path: &std::path::Path,
+    context: &RenderContext,
+) -> String {
+    let mut output = render_onboard_apply_summary(name, result, output_path, context);
+    output.push_str(&render_onboard_access_commands(name, result, context));
     output
 }
 
@@ -874,6 +1223,9 @@ pub(crate) fn render_error(
             "{}\n",
             serde_json::to_string_pretty(&details).expect("JSON values serialize")
         ),
+        OutputFormat::Text if context.detail == Detail::Concise => {
+            render_concise_error(&message, interrupted, remaining, help.as_deref(), context)
+        }
         OutputFormat::Text => {
             let mut output = format!(
                 "{} {} · {}\n",
@@ -911,6 +1263,105 @@ pub(crate) fn render_error(
     }
 }
 
+/// Rail-aligned error output for `Detail::Concise` (`nemoclaw onboard`),
+/// stripping internal OpenTofu wrapper headers while preserving the cause,
+/// remaining-state guidance, saved file path, and retry command.
+fn render_concise_error(
+    message: &str,
+    interrupted: bool,
+    remaining: &str,
+    help: Option<&str>,
+    context: &RenderContext,
+) -> String {
+    let palette = context.error_palette;
+    let rail = palette.paint("│", Tone::Muted);
+    let diamond = palette.paint("◇", Tone::Accent);
+    let label = |text: &str| palette.paint(&format!("{text:<9}"), Tone::Muted);
+    let name = context
+        .deployment_name
+        .as_deref()
+        .map(terminal_text)
+        .unwrap_or_else(|| "your agent".into());
+    let elapsed = duration(context.started.elapsed());
+    let (marker, heading) = if interrupted {
+        (
+            palette.paint("!", Tone::Warning),
+            format!("{} interrupted ({elapsed})", context.operation),
+        )
+    } else {
+        let action = match context.operation {
+            "Plan" => "prepare",
+            "Apply" => "start",
+            _ => "run",
+        };
+        (
+            palette.paint("✗", Tone::Error),
+            format!("Couldn't {action} {name} ({elapsed})"),
+        )
+    };
+    let mut output = format!("  {rail}\n  {marker} {heading}\n");
+    let summary = concise_error_message(message);
+    if !summary.is_empty() {
+        for line in summary.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                output.push_str(&format!("    {trimmed}\n"));
+            }
+        }
+    }
+    if !remaining.is_empty() {
+        output.push_str(&format!(
+            "    {}\n",
+            palette.paint(remaining, Tone::Warning)
+        ));
+    }
+    if let Some(help) = help {
+        output.push_str(&format!("    {}\n", terminal_text(help)));
+    }
+    if let Some(input) = &context.input {
+        let retry_op = match context.operation {
+            "Plan" => "plan",
+            "Apply" => "apply",
+            _ => "apply",
+        };
+        output.push_str(&format!(
+            "  {diamond} {} {} (saved; state: {})\n  {diamond} {} {}\n",
+            label("Config"),
+            terminal_text(&input.display().to_string()),
+            terminal_text(&context.state_dir.display().to_string()),
+            label("Retry"),
+            palette.paint(
+                &context.follow_up_command(retry_op, Some(input)),
+                Tone::Accent
+            ),
+        ));
+    }
+    context.append_warnings(&mut output);
+    output
+}
+
+/// Drops internal OpenTofu wrapper headers when a human-readable detail line
+/// follows, and trims redundant prerequisite prefixes.
+fn concise_error_message(message: &str) -> String {
+    let body = if let Some((first, rest)) = message.split_once('\n')
+        && (first.starts_with("OpenTofu plan failed:")
+            || first.starts_with("OpenTofu apply failed:"))
+        && !rest.trim().is_empty()
+    {
+        rest.trim()
+    } else {
+        message.trim()
+    };
+    let body = body
+        .strip_prefix("The selected engine does not meet gateway prerequisites: ")
+        .unwrap_or(body);
+    let mut chars = body.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -932,7 +1383,6 @@ mod tests {
         super::render(
             CommandResult::Authored {
                 path: Some(path.into()),
-                missing_credentials: Vec::new(),
             },
             OutputFormat::Text,
             &RenderContext::new(&cli),
@@ -944,11 +1394,11 @@ mod tests {
     fn saving_names_the_exact_plan_and_apply_commands() {
         let text = authored("deployment.yaml");
         assert!(
-            text.contains("\n  nemoclaw plan deployment.yaml\n"),
+            text.contains("\n    nemoclaw plan deployment.yaml\n"),
             "{text}"
         );
         assert!(
-            text.contains("\n  nemoclaw apply deployment.yaml\n"),
+            text.contains("\n    nemoclaw apply deployment.yaml\n"),
             "{text}"
         );
         assert!(
@@ -966,16 +1416,12 @@ mod tests {
         let styled = super::render(
             CommandResult::Authored {
                 path: Some("deployment.yaml".into()),
-                missing_credentials: Vec::new(),
             },
             OutputFormat::Text,
             &context,
         )
         .unwrap();
         assert!(styled.contains('\x1b'), "{styled:?}");
-        assert!(
-            styled.contains("Authored desired state: \x1b[38;2;118;185;0mdeployment.yaml\x1b[0m\n")
-        );
         assert!(styled.contains("\x1b[38;2;118;185;0mnemoclaw plan deployment.yaml\x1b[0m"));
         assert!(styled.contains("\x1b[2mApply pulls images"));
         let stripped = styled
@@ -1615,7 +2061,6 @@ mod tests {
             let result = if operation == "onboard" {
                 CommandResult::Authored {
                     path: Some("deployment.yaml".into()),
-                    missing_credentials: Vec::new(),
                 }
             } else {
                 CommandResult::Operation(Box::new(
@@ -1740,6 +2185,55 @@ mod tests {
     }
 
     #[test]
+    fn destroy_names_the_objects_and_subnet_expected_from_saved_configuration() {
+        let storage = json!({
+            "engine":"unix:///var/run/docker.sock",
+            "volumes":["nc-0123456789abcdef-gateway-data"],
+            "networks":["nc-0123456789abcdef-network"],
+            "containers":["nc-0123456789abcdef-gateway-initialize"],
+            "subnet":"10.200.7.0/24"
+        });
+        for (args, outcome) in [
+            (&["nemoclaw", "plan", "--destroy"][..], "planned"),
+            (&["nemoclaw", "destroy"][..], "destroyed"),
+        ] {
+            let text = render(
+                args,
+                json!({"outcome":outcome,"changes":[],
+                    "retained":["openshell_gateway_storage.runtime","docker_volume.inference_storage_inference_qwen"],
+                    "expectedRetainedObjects":{"openshell_gateway_storage.runtime":storage}}),
+            );
+            let (_, keep) = text.split_once("Retained resources:").unwrap();
+            let (storage, model) = keep.split_once("model cache/qwen").unwrap();
+            assert!(storage.contains("gateway storage"), "{text}");
+            assert!(storage.contains("Expected objects"), "{text}");
+            assert!(storage.contains("configured subnet"), "{text}");
+            assert!(!storage.contains("reserving"), "{text}");
+            for object in [
+                "unix:///var/run/docker.sock",
+                "nc-0123456789abcdef-gateway-data",
+                "nc-0123456789abcdef-network",
+                "nc-0123456789abcdef-gateway-initialize",
+                "10.200.7.0/24",
+            ] {
+                assert!(storage.contains(object), "{object} missing from:\n{text}");
+            }
+            assert!(!model.contains("nc-0123456789abcdef"), "{text}");
+            assert!(
+                keep.contains("docs/build-deploy/state.md#finding-retained-docker-objects"),
+                "{text}"
+            );
+        }
+        // A cluster's retained storage has no engine objects to name, and no
+        // pointer to the Docker inventory.
+        let text = render(
+            &["nemoclaw", "destroy"],
+            json!({"outcome":"destroyed","changes":[],"retained":["openshell_kubernetes_storage.runtime"]}),
+        );
+        assert!(!text.contains("finding-retained-docker-objects"), "{text}");
+    }
+
+    #[test]
     fn a_completed_apply_does_not_claim_responses_and_json_keeps_sdk_facts() {
         let result = json!({"outcome":"succeeded","changes":[]});
         let text = render(&["nemoclaw", "apply", "spark.yaml"], result.clone());
@@ -1760,7 +2254,7 @@ mod tests {
             json!({"outcome":"destroyed","changes":[],"retained":["openshell_workspace.deployment"]}),
         );
         assert!(text.contains("Destroy complete"));
-        assert!(text.contains("Nothing to remove. Retained data unchanged."));
+        assert!(text.contains("Nothing to remove."));
     }
 
     #[test]
